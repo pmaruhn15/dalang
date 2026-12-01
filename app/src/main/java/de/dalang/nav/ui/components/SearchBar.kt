@@ -24,7 +24,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.dalang.nav.search.SearchResult
@@ -36,7 +39,8 @@ fun SearchBar(
     onQueryChange: (String) -> Unit,
     results: List<SearchResult>,
     isSearching: Boolean,
-    onResultClick: (SearchResult) -> Unit,
+    /** true = Ziel gewählt (Suche schließen), false = weiter tippen (Straße gewählt, Hausnummer folgt). */
+    onResultClick: (SearchResult) -> Boolean,
     onClear: () -> Unit,
     onMenuClick: (() -> Unit)? = null,
     onFocusChanged: ((Boolean) -> Unit)? = null,
@@ -47,6 +51,9 @@ fun SearchBar(
     var isFocused by remember { mutableStateOf(false) }
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    // Eigener TextFieldValue, damit von außen gesetzter Text („Hauptstraße “) den Cursor ans Ende bekommt
+    var field by remember { mutableStateOf(TextFieldValue(query, TextRange(query.length))) }
+    val fieldValue = if (field.text == query) field else TextFieldValue(query, TextRange(query.length))
 
     Column(
         modifier = modifier
@@ -105,10 +112,11 @@ fun SearchBar(
                         }
 
                         BasicTextField(
-                            value = query,
+                            value = fieldValue,
                             onValueChange = {
-                                onQueryChange(it)
-                                isExpanded = it.isNotEmpty()
+                                field = it
+                                if (it.text != query) onQueryChange(it.text)
+                                isExpanded = it.text.isNotEmpty()
                             },
                             textStyle = TextStyle(
                                 color = MaterialTheme.colorScheme.onSurface,
@@ -172,28 +180,32 @@ fun SearchBar(
                         )
                     }
                 } else {
+                    val select: (SearchResult) -> Unit = { selectedResult ->
+                        // Straße gewählt → Feld zeigt „<Straße> “, Fokus/Tastatur bleiben für die Hausnummer.
+                        // Sonst Fokus/Keyboard weg, bevor die Suchleiste verschwindet (LayoutCoordinate-Crash);
+                        // die Route kommt asynchron, die Leiste verschwindet also erst nach diesem Handler.
+                        if (onResultClick(selectedResult)) {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                            isExpanded = false
+                            onClear()
+                        }
+                    }
+                    val firstFar = results.indexOfFirst { it.isFar }
                     LazyColumn {
                         itemsIndexed(
                             items = results,
                             key = { index, result -> "search_${index}_${result.lat}_${result.lon}" }
-                        ) { _, result ->
-                            SearchResultItem(
-                                result = result,
-                                onClick = {
-                                    // WICHTIG: Erst Fokus und Keyboard entfernen BEVOR UI geändert wird
-                                    // Das verhindert den LayoutCoordinate Crash
-                                    focusManager.clearFocus()
-                                    keyboardController?.hide()
-
-                                    // Dann UI aktualisieren
-                                    val selectedResult = result
-                                    isExpanded = false
-                                    onClear()
-
-                                    // Zuletzt Ziel auswählen (kann UI-Änderungen auslösen)
-                                    onResultClick(selectedResult)
-                                }
-                            )
+                        ) { index, result ->
+                            if (index == firstFar) {
+                                Text(
+                                    text = "Weiter entfernt",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp)
+                                )
+                            }
+                            SearchResultItem(result = result, onClick = select)
                         }
                     }
                 }
@@ -202,42 +214,71 @@ fun SearchBar(
     }
 }
 
+/** Name / „Typ · Adresse“ / Entfernung, darunter auswählbare Teilziele (Parkplatz, Bahnhof). */
 @Composable
 private fun SearchResultItem(
     result: SearchResult,
-    onClick: () -> Unit
+    onClick: (SearchResult) -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            val parts = result.displayName.split(",")
-            Text(
-                text = parts.first().trim(),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            if (parts.size > 1) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onClick(result) }
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = parts.drop(1).take(2).joinToString(",").trim(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
+                    text = result.title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                val details = listOf(result.typeLabel, result.address).filter { it.isNotBlank() }
+                if (details.isNotEmpty()) {
+                    Text(
+                        text = details.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            DistanceText(result.distance)
+        }
+        result.related.forEach { sub ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onClick(sub) }
+                    .padding(start = 32.dp, end = 16.dp, top = 2.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "↳ ${sub.title}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                DistanceText(sub.distance)
             }
         }
+    }
+}
 
-        // Distanz anzeigen wenn vorhanden
-        if (result.distance > 0) {
-            Text(
-                text = DistanceFormatter.formatKilometersSimple(result.distance),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
+@Composable
+private fun DistanceText(km: Double) {
+    if (km > 0) {
+        Text(
+            text = DistanceFormatter.formatKilometersSimple(km),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 8.dp)
+        )
     }
 }

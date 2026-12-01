@@ -52,6 +52,8 @@ object GpsTrackLogger {
 
     fun stopSession() {
         CrashLogger.log("GpsTrackLogger: Session stopped with ${trackPoints.size} points, ${laneEvents.size} lane events")
+        // Punkte, die später ohne neue Sitzung dazukommen, gehören nicht mehr zu dieser: ihr Export datiert ab dem ersten Punkt
+        sessionStartTime = 0L
     }
 
     fun setEnabled(enabled: Boolean) {
@@ -116,12 +118,14 @@ object GpsTrackLogger {
         try {
             val points = trackPoints.toList()
             if (points.isEmpty()) return null
+            // ohne startSession (ÖPNV-Begleitung, freie Fahrt) gilt der erste Punkt — sonst trüge die Datei das Datum 1970
+            val startTime = sessionStartTime.takeIf { it > 0 } ?: points.first().timestamp
 
             val gpxContent = buildString {
                 appendLine("""<?xml version="1.0" encoding="UTF-8"?>""")
                 appendLine("""<gpx version="1.1" creator="DaLang Nav" xmlns="http://www.topografix.com/GPX/1/1">""")
                 appendLine("  <trk>")
-                appendLine("    <name>DaLang Track ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.GERMANY).format(Date(sessionStartTime))}</name>")
+                appendLine("    <name>DaLang Track ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.GERMANY).format(Date(startTime))}</name>")
                 appendLine("    <trkseg>")
 
                 for (point in points) {
@@ -159,7 +163,7 @@ object GpsTrackLogger {
                 appendLine("</gpx>")
             }
 
-            val fileName = "dalang_track_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date(sessionStartTime))}.gpx"
+            val fileName = "dalang_track_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date(startTime))}.gpx"
             val file = File(context.getExternalFilesDir(null), fileName)
             file.writeText(gpxContent)
 

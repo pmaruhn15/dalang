@@ -16,6 +16,12 @@ data class NavigationState(
     val destination: LatLng? = null,
     val destinationName: String? = null,
     val isRecalculating: Boolean = false,
+    /** Vorschau ohne frischen Fix ab der letzten bekannten Position berechnet: die Vorschau sagt es dazu. */
+    val approximateStart: Boolean = false,
+    /** Auf der Route, aber falsch herum (RouteProgress.wrongWay): Panel zeigt "Bitte wenden". */
+    val wrongWay: Boolean = false,
+    /** Off-Route erkannt, Neuberechnung läuft/steht an: kein Manöver der alten Route zeigen. */
+    val offRoute: Boolean = false,
     val hasArrived: Boolean = false,
     // Waypoint (Zwischenziel) - z.B. McDonald's oder Tankstelle
     val waypoint: LatLng? = null,
@@ -42,7 +48,9 @@ data class NavigationState(
     fun findNextRelevantStepIndex(): Int? {
         val steps = route?.steps ?: return null
         for (i in (currentStepIndex + 1) until steps.size) {
-            if (steps[i].isRelevantManeuver()) {
+            // Innere arrive/depart einer Route mit Zwischenziel nicht als Manöver anzeigen
+            val inner = i < steps.lastIndex && steps[i].maneuver.type in setOf("arrive", "depart")
+            if (steps[i].isRelevantManeuver() && !inner) {
                 return i
             }
         }
@@ -158,6 +166,134 @@ fun RouteStep.isRelevantManeuver(): Boolean {
     }
 }
 
+/**
+ * Voransage-Distanzen (m) nach Straßentyp des Abschnitts, auf dem man auf das Manöver
+ * zufährt (= aktueller Step) — NICHT nach eigenem Tempo, sonst gilt im Autobahnstau
+ * das Stadt-Schema. Autobahn: OSM highway=motorway (über OSRM-classes) oder, für
+ * Schnellstraßen/unbekannt, geplanter Schnitt >= 85 km/h aus dem Routing.
+ * Die erste (größte) Distanz ist auch der Punkt, ab dem die Spuranzeige erscheint.
+ */
+fun announceDistancesM(roadStep: RouteStep?): List<Int> = when {
+    isFastRoad(roadStep) -> listOf(5000, 1000, 300)  // Fernankündigung, Vorbereitung, kurz davor
+    plannedKmh(roadStep) >= 55 -> listOf(500, 100)   // Landstraße
+    else -> listOf(200, 50)                           // Stadt: vorbereiten + jetzt
+}
+
+/**
+ * Voransage-Schwellen für Manöver [r] von [steps]. Vor dem Ziel keine unter [ARRIVE_ANNOUNCE_MIN_M]: dort kommt gleich
+ * "Ziel erreicht" (Ankunft ab < 100 m Restroute) — sonst käme die Voransage unmittelbar vor "Ziel erreicht".
+ */
+fun announceDistancesFor(steps: List<RouteStep>, r: Int, guidance: Guidance = Guidance.CAR): List<Int> {
+    val th = guidance.announceM ?: announceDistancesM(steps.getOrNull(r - 1))
+    return if (r == steps.lastIndex && steps[r].maneuver.type == "arrive") th.filter { it > ARRIVE_ANNOUNCE_MIN_M } else th
+}
+const val ARRIVE_ANNOUNCE_MIN_M = 100
+
+/** arrive/depart mitten in der Route = Zwischenziel-Naht der kombinierten Waypoint-Route. */
+fun isInnerStop(steps: List<RouteStep>, i: Int): Boolean {
+    val type = steps[i].maneuver.type
+    return (type == "arrive" && i < steps.size - 1) || (type == "depart" && i > 0)
+}
+
+/** Fällige Voransage: [text] für Manöver [step] (Index) in [distanceM]; [then] = mit angesagte Folgemanöver. */
+class Announcement(val text: String, val step: Int, val distanceM: Double, val then: List<Int> = emptyList())
+
+/**
+ * Distanz-Voransage für das nächste relevante Manöver nach [stepIndex], gemessen entlang der Route ([distanceToStep]).
+ * Kein Distanz-Fenster (bei 120 km/h springt GPS 33 m/s weit drüber), sondern "Schwelle unterschritten und noch nicht
+ * angesagt" ([consumeAnnouncements]); Auto: Schwellen nach Straßentyp des Steps, auf dem man zufährt.
+ * Rad/Fuß: dicht folgende Manöver ([chainedManeuvers]) kommen mit der letzten Ansage mit ("Gleich …, dann …") und
+ * werden nicht nochmal einzeln angesagt; ist die Folge länger, kommt der Rest als "Danach …", sobald das erste
+ * passiert ist. Verbrauchte Schwellen landen in [announced] (Manöver-Ort, Schwelle).
+ * null = nichts fällig.
+ */
+fun dueAnnouncement(
+    steps: List<RouteStep>, stepIndex: Int, distanceToStep: (Int) -> Double,
+    announced: MutableSet<Pair<LatLng, Int>>, guidance: Guidance = Guidance.CAR
+): Announcement? {
+    val r = (stepIndex + 1 until steps.size).firstOrNull { steps[it].isRelevantManeuver() && !isInnerStop(steps, it) } ?: return null
+    val step = steps[r]
+    val d = distanceToStep(r)
+    val thresholds = announceDistancesFor(steps, r, guidance)
+    val key = step.maneuver.location
+    val consume = consumeAnnouncements(d, thresholds, thresholds.filter { (key to it) in announced }.toSet())
+    /** Folgemanöver als angesagt merken; true = war noch offen. */
+    fun mark(c: Int) = announceDistancesFor(steps, c, guidance).map { announced.add(steps[c].maneuver.location to it) }.any { it }
+    if (consume.isEmpty()) {
+        // r ist fertig angesagt (als "…, dann r"). Geht die dichte Folge dahinter weiter (mehr als drei Manöver am
+        // Stück), die nächsten jetzt nachschieben — nach dem Passieren von r käme ihre Ansage zu spät.
+        if (thresholds.isEmpty() || thresholds.any { (key to it) !in announced }) return null
+        val more = chainedManeuvers(steps, r, guidance).filter { mark(it) }
+        if (more.isEmpty()) return null
+        val text = "Danach " + more.joinToString(", dann ") { steps[it].toGermanInstruction().replaceFirstChar { c -> c.lowercase() } }
+        return Announcement(text, more.first(), distanceToStep(more.first()), more.drop(1))
+    }
+    consume.forEach { announced.add(key to it) }
+    val then = if (thresholds.min() in consume) chainedManeuvers(steps, r, guidance).onEach { mark(it) } else emptyList()
+    return Announcement(announcementText(d, step, guidance, then.map { steps[it] }), r, d, then)
+}
+
+/**
+ * Rad/Fuß: Manöver, die so dicht auf Manöver [r] folgen (je < [Guidance.chainStepsBelowM]: Rad 50 m ≈ 9 s,
+ * Fuß 30 m), dass ihre eigene Ansage erst nach dem Passieren des vorigen und damit zu spät käme — bei 10–20 m
+ * Lagefehler um Ecken oft gar nicht mehr. Sie werden mit der letzten Ansage von [r] mit angesagt, höchstens zwei
+ * ("Gleich links abbiegen, dann rechts abbiegen, dann links halten"). Auto: nie.
+ */
+fun chainedManeuvers(steps: List<RouteStep>, r: Int, guidance: Guidance): List<Int> {
+    val limit = guidance.chainStepsBelowM
+    val chain = ArrayList<Int>(2)
+    var gap = 0.0
+    for (next in r + 1 until steps.size) {
+        gap += steps[next - 1].distance
+        if (gap >= limit) break
+        if (!steps[next].isRelevantManeuver()) continue
+        if (steps[next].maneuver.type in setOf("arrive", "depart")) break
+        chain += next
+        if (chain.size == 2) break
+        gap = 0.0
+    }
+    return chain
+}
+
+/**
+ * Text der Voransage [distanceM] vor [step]. Auto: auf 50 m bzw. 0,5 km gerundet. Rad/Fuß ([Guidance.announceM]):
+ * unter 100 m auf 10 m, und sobald die kleinste Schwelle mitverbraucht ist ([consumeAnnouncements]) "Gleich …" —
+ * "In 10 Metern" wäre bei 5–10 m GPS-Fehler eine Scheingenauigkeit. [then]: dicht folgende Manöver ([chainedManeuvers]).
+ */
+fun announcementText(distanceM: Double, step: RouteStep, guidance: Guidance = Guidance.CAR, then: List<RouteStep> = emptyList()): String {
+    val instruction = step.toGermanInstruction()
+    val slow = guidance.announceM
+    if (slow != null && distanceM < slow.min() * 1.5) {
+        return "Gleich " + (listOf(step) + then).joinToString(", dann ") { it.toGermanInstruction().replaceFirstChar { c -> c.lowercase() } }
+    }
+    val dist = if (distanceM >= 950) {
+        val km = Math.round(distanceM / 500.0) * 0.5  // auf 0,5 km
+        if (km % 1.0 == 0.0) "${km.toInt()} Kilometern" else "${km.toString().replace('.', ',')} Kilometern"
+    } else if (slow != null && distanceM < 95) {
+        "${Math.round(distanceM / 10.0) * 10} Metern"
+    } else {
+        "${(Math.round(distanceM / 50.0) * 50).coerceAtLeast(50)} Metern"
+    }
+    return "In $dist: $instruction"
+}
+
+/**
+ * Ziel erreicht: Routenende entlang des Wegs ([RouteProgress.atRouteEnd]), oder Zielpunkt (liegt oft neben dem Weg)
+ * nah UND Restroute kurz. [toDestM] = Luftlinie zum Ziel.
+ */
+fun hasArrived(p: RouteProgress, toDestM: Double, guidance: Guidance = Guidance.CAR): Boolean =
+    p.atRouteEnd || p.matched && toDestM < guidance.arrivalRadiusDestM && p.remainingM < guidance.arrivalMaxRemainingM
+
+/** Autobahn (OSM motorway) oder Schnellstraße (geplant >= 85 km/h). */
+fun isFastRoad(roadStep: RouteStep?): Boolean = roadStep?.isMotorway == true || plannedKmh(roadStep) >= 85
+
+// Straßentyp aus der verkehrsfreien Dauer: die HERE-Gesamtdauer wird global auf die Steps
+// skaliert, Stau irgendwo würde sonst eine freie Autobahn zur "Landstraße" machen.
+private fun plannedKmh(roadStep: RouteStep?): Double {
+    val dur = roadStep?.freeFlowDuration ?: roadStep?.duration ?: 0.0
+    return if (roadStep != null && dur > 0) roadStep.distance / dur * 3.6 else 0.0
+}
+
 fun RouteStep.toGermanInstruction(): String {
     val directionText = when (maneuver.type) {
         "depart" -> "Los geht's"
@@ -208,37 +344,30 @@ fun RouteStep.toGermanInstruction(): String {
 }
 
 /**
- * Formatiert eine Distanz für die Anzeige mit intelligenter Rundung.
- * - Unter 100m: auf 10m runden (10, 20, 30, ... 90m)
- * - 100-500m: auf 50m runden (100, 150, 200, ... 500m)
- * - 500m-1km: auf 100m runden (500, 600, ... 1000m)
- * - Über 1km: auf 0.1km Genauigkeit
+ * Distanz für die Anzeige (Panel, Benachrichtigung) — die eine Stelle dafür, in allen Modi. Gerundet, nicht abgeschnitten.
+ * - unter 100 m auf 10 m (mindestens „10 m“) — feiner als die Ansage des Autos, die dort bei 50 m bleibt: kurz vor dem
+ *   Manöver soll die Zahl sichtbar herunterzählen;
+ * - bis unter 950 m auf 50 m, wie die Ansage ([announcementText]);
+ * - ab 950 m in Kilometern wie die Ansage, aber auf 0,1 km (die Ansage rundet auf halbe Kilometer), ab 10 km ganze.
+ * Die Stufen schließen aneinander an (… 90 m, 100 m, 150 m … 900 m, 1,0 km …): beim Herunterzählen wird die Zahl nie
+ * wieder größer.
  */
 fun Double.formatDistance(): String {
-    // Intelligente Rundung basierend auf Distanz
-    val rounded = when {
-        this < 100 -> (this / 10).toInt() * 10.0
-        this < 500 -> (this / 50).toInt() * 50.0
-        this < 1000 -> (this / 100).toInt() * 100.0
-        else -> this  // Über 1km: keine Rundung der Meter, km-Formatierung macht das
+    val m = when {
+        this < 95 -> Math.round(this / 10) * 10
+        this < 950 -> Math.round(this / 50) * 50
+        else -> Math.round(this / 100) * 100
     }
-
     return when {
-        rounded >= 1000 -> {
-            val km = rounded / 1000
-            if (km >= 10) {
-                "${km.toInt()} km"
-            } else {
-                String.format("%.1f km", km)
-            }
-        }
-        rounded < 10 -> "10 m"  // Minimum 10m anzeigen
-        else -> "${rounded.toInt()} m"
+        m >= 9950 -> "${Math.round(this / 1000)} km"
+        m >= 1000 -> String.format("%.1f km", m / 1000.0)
+        else -> "${maxOf(m, 10L)} m"
     }
 }
 
+/** Gerundet wie [RouteAlternatives.durationLabel], damit Panel und Vorschau dieselbe Minute zeigen. */
 fun Double.formatDuration(): String {
-    val minutes = (this / 60).toInt()
+    val minutes = Math.round(this / 60).toInt()
     val hours = minutes / 60
     val remainingMinutes = minutes % 60
 

@@ -8,26 +8,39 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.view.animation.LinearInterpolator
+import android.content.res.Configuration
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import de.dalang.nav.R
-import de.dalang.nav.navigation.AlternativeRoute
 import de.dalang.nav.navigation.LatLng
 import de.dalang.nav.navigation.Poi
 import de.dalang.nav.navigation.PoiType
+import de.dalang.nav.navigation.PreviewLine
 import de.dalang.nav.navigation.Route
+import de.dalang.nav.navigation.RouteAlternatives
+import de.dalang.nav.navigation.RerouteOffer
 import de.dalang.nav.navigation.TrafficLevel
 import de.dalang.nav.navigation.TrafficSegment
+import de.dalang.nav.navigation.TravelMode
 import de.dalang.nav.settings.FuelType
 import de.dalang.nav.settings.SettingsRepository
+import de.dalang.nav.transit.TransitItinerary
 import de.dalang.nav.ui.theme.MapColors
+import de.dalang.nav.ui.transit.TransitMapLayers
 import de.dalang.nav.util.CrashLogger
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -68,11 +81,33 @@ fun MapViewComposable(
     poiSettingsVersion: Int = 0,  // Trigger für POI Layer Visibility Update
     onMapClick: ((LatLng) -> Unit)? = null,
     onPoiClick: ((Poi) -> Unit)? = null,  // Callback wenn POI-Marker geklickt wird
-    onAlternativeRouteClick: ((Int) -> Unit)? = null,  // Callback wenn Alternative geklickt (Index)
+    onAlternativeRouteClick: ((Int) -> Unit)? = null,  // Vorschau: Route gewählt (0 = Haupt, i = alternatives[i-1])
+    previewLines: List<PreviewLine> = emptyList(),  // im ViewModel vorberechnet (Hintergrund-Thread)
+    rerouteOffer: RerouteOffer? = null,  // Umleitungs-Angebot während der Fahrt (grün)
     isDarkThemeOverride: Boolean? = null,  // null = System entscheidet
+    travelMode: TravelMode = TravelMode.CAR,  // Kamera der Fahransicht; zu Fuß kommt die Blickrichtung aus [heading] (Kompass)
+    transitItinerary: TransitItinerary? = null,  // ÖPNV: gewählte (Vorschau) bzw. begleitete Verbindung, null = keine
+    transitPanelFraction: Float = 0.65f,  // so viel der Kartenhöhe verdeckt das ÖPNV-Panel unten (Kamera-Ausschnitt der Verbindung)
+    obstruction: MapObstruction? = null,  // gemessen, was Statusleiste und Panel von der Karte verdecken; null = hier geschätzt
+    fabOnTop: Boolean = false,  // der Debug-Knopf sitzt oben rechts (Platz des Kompass-Knopfs: NavCameraState.compassMargins)
+    fabDropPx: Int = 0,  // … und ist um so viel nach unten gerückt (Zwischenziel-Anzeige darüber)
+    transitFit: Boolean = true,  // false: die Kamera nicht (wieder) auf die ganze Verbindung einpassen (am Ziel)
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+
+    // Was die Karte verdeckt (sie liegt randlos unter Statusleiste und Panels) — für Kamera-Rand und Kompass-Knopf
+    val density = LocalDensity.current
+    val statusBarPx = WindowInsets.statusBars.getTop(density)
+    val navBarPx = WindowInsets.navigationBars.getBottom(density)
+    val safeStartPx = WindowInsets.safeDrawing.getLeft(density, LocalLayoutDirection.current)
+    val safeEndPx = WindowInsets.safeDrawing.getRight(density, LocalLayoutDirection.current)
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val dpPx = density.density
+    // Gemessen von MainActivity ([obstruction]); bis das Panel vermessen ist, geschätzt (ÖPNV: Spalte 360 dp im
+    // Querformat, sonst transitPanelFraction; Fahr-Panel ~200 dp)
+    fun obstructed(viewH: Int): MapObstruction = obstruction ?: MapObstruction.estimated(
+        statusBarPx, navBarPx, safeStartPx, viewH, dpPx, transitItinerary != null, transitPanelFraction, landscape, isNavigating)
     val lifecycleOwner = LocalLifecycleOwner.current
     val isDarkTheme = isDarkThemeOverride ?: isSystemInDarkTheme()
 
@@ -84,7 +119,46 @@ fun MapViewComposable(
     var mapLibreMap by remember { mutableStateOf<MapLibreMap?>(null) }
     var isMapReady by remember { mutableStateOf(false) }
     var hasCenteredOnLocation by remember { mutableStateOf(false) }
+    // Fahransicht / freier Modus / Mitführen nach Navigationsende (kein Compose-State: im update-Lambda geschrieben)
+    val camState = remember { NavCameraState() }
+    val gestureListenerAdded = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    // Tickt im freien Modus, damit der Rückkehr-Timer auch ohne GPS-Update greift
+    var cameraTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(isNavigating) {
+        while (isNavigating) {
+            kotlinx.coroutines.delay(1000)
+            if (camState.isFree) cameraTick++
+        }
+    }
     var styleVersion by remember { mutableIntStateOf(0) }
+
+    // Letzte verlässliche Fahrtrichtung (ab 5 km/h) — hält den Pfeil an der Ampel ruhig
+    var lastKnownBearing by remember { mutableFloatStateOf(0f) }
+    LaunchedEffect(speed, bearing) {
+        if (speed > 1.39f) lastKnownBearing = bearing
+    }
+    // Zu Fuß drehen Karte und Pfeil nach dem Kompass (geglättet: HeadingFilter), so wie man das Handy hält — die Route
+    // richtet nur die Position aus. Zöge sie auch die Drehung an sich, sähe man vom Drehen des Handys nichts.
+    val compass = travelMode == TravelMode.WALK
+    val effectiveRotation = if (compass) heading else if (speed > 1.39f) bearing else lastKnownBearing
+
+    // Ego-Pose für Marker UND Kamera: pro Fix eine Animation auf die Prognose (Fix + v·Δt, wenn möglich
+    // entlang der Route) statt auf den Fix selbst — sonst steht beides eine Fix-Periode hinter dem Auto.
+    val shownPose = remember { ShownPose() }
+    val fixPlan = remember(currentLocation) {
+        currentLocation?.let { fix ->
+            val now = android.os.SystemClock.uptimeMillis()
+            val dt = MarkerPrediction.intervalMs(shownPose.lastFixAtMs, now)
+            shownPose.lastFixAtMs = now
+            MarkerPrediction.plan(shownPose.pos, fix, speed, bearing, effectiveRotation, dt, route?.geometry, now, rotation = heading.takeIf { compass })
+        }
+    }
+    // Zu Fuß dreht der Kompass auch zwischen den Fixes (sonst hinge die Karte bis zu 1 s hinter dem Handy)
+    val turnedFor = remember { arrayOfNulls<MarkerPrediction.Plan>(1) }
+    val posePlan = remember(fixPlan, if (compass) heading else 0f) {
+        if (!compass || fixPlan == null || turnedFor[0] !== fixPlan) fixPlan.also { turnedFor[0] = it }
+        else fixPlan.turned(shownPose.pos, heading, android.os.SystemClock.uptimeMillis())
+    }
 
     // Stabilisierter Zoom-Level: nur ändern wenn signifikante Differenz (> 0.3)
     // Verhindert Flackern der Straßennamen-Labels durch Micro-Zoom-Änderungen
@@ -95,8 +169,49 @@ fun MapViewComposable(
     // würde sonst die initialen (null) Werte von route/pois/Callbacks für immer
     // einfangen — Klicks auf Alternativrouten oder POIs würden ins Leere gehen.
     val currentPois by rememberUpdatedState(pois)
-    val currentRoute by rememberUpdatedState(route)
+    // Vorschau: alle Routen, nur abweichende Teile (gegenüber der gewählten), Badge-Punkte
+    // Nur gültig, solange sie zur angezeigten Route gehören (Berechnung läuft asynchron nach)
+    val previewLines = previewLines.takeIf { !isNavigating && it.firstOrNull()?.route === route } ?: emptyList()
+    val currentPreviewLines by rememberUpdatedState(previewLines)
     val currentIsNavigating by rememberUpdatedState(isNavigating)
+
+    // Ausschnitt einpassen (Routenvorschau bzw. ÖPNV-Verbindung) — und mit welchem Panel-Maß das zuletzt geschah
+    val fittedWith = remember { arrayOfNulls<MapObstruction>(1) }
+    fun fitPreview(map: MapLibreMap, shown: Route) {
+        try {
+            val points = previewLines.flatMap { it.route.geometry }.ifEmpty { shown.geometry }
+                .filter { it.lat >= -90 && it.lat <= 90 && it.lng >= -180 && it.lng <= 180 }
+            if (points.size < 2) return
+            val bounds = LatLngBounds.Builder()
+            points.forEach { bounds.include(org.maplibre.android.geometry.LatLng(it.lat, it.lng)) }
+            fittedWith[0] = obstruction
+            // gemessenes Panel: in die freie Karte einpassen (Querformat: rechts neben die Spalte); sonst gleichmäßiger Rand
+            val pad = obstruction?.let { NavCameraState.fitPadding(mapView?.width ?: 0, mapView?.height ?: 0, it, 100) }
+                ?: intArrayOf(100, 100, 100, 100)
+            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), pad[0], pad[1], pad[2], pad[3]), 1000)
+        } catch (e: Exception) {
+            CrashLogger.logError("MapView", "Camera bounds animation failed", e)
+        }
+    }
+    fun fitTransit(map: MapLibreMap, itinerary: TransitItinerary) {
+        // wie fitPreview: nur gültige Koordinaten, und ein Fehler der Karte beendet nicht die App
+        try {
+            val points = itinerary.legs.flatMap { it.geometry }
+                .filter { it.lat >= -90 && it.lat <= 90 && it.lng >= -180 && it.lng <= 180 }
+            if (points.size < 2) return
+            val bounds = LatLngBounds.Builder()
+            points.forEach { bounds.include(org.maplibre.android.geometry.LatLng(it.lat, it.lng)) }
+            // in die freie Karte: unten bzw. links (Querformat) Platz für das Panel, oben für die Statusleiste
+            val w = mapView?.width ?: 0
+            val h = mapView?.height ?: 0
+            fittedWith[0] = obstruction
+            val pad = NavCameraState.fitPadding(w, h, obstructed(h), (32 * dpPx).toInt()) ?: intArrayOf(100, 100, 100, 100)
+            // Norden oben, ohne Neigung (nach der Fußweg-Führung steht die Kamera geneigt in Blickrichtung)
+            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 0.0, 0.0, pad[0], pad[1], pad[2], pad[3]), 1000)
+        } catch (e: Exception) {
+            CrashLogger.logError("MapView", "Transit bounds animation failed", e)
+        }
+    }
     val currentOnAlternativeRouteClick by rememberUpdatedState(onAlternativeRouteClick)
     val currentOnPoiClick by rememberUpdatedState(onPoiClick)
     val currentOnMapClick by rememberUpdatedState(onMapClick)
@@ -165,9 +280,9 @@ fun MapViewComposable(
 
                                     // Klick-Handler fuer Kartenklicks (inkl. POI-Erkennung)
                                     map.addOnMapClickListener { point ->
-                                        val routeNow = currentRoute
+                                        val lines = currentPreviewLines
                                         val altClick = currentOnAlternativeRouteClick
-                                        CrashLogger.log("MapView: Map clicked at ${point.latitude}, ${point.longitude} (alts=${routeNow?.alternatives?.size ?: 0}, navigating=$currentIsNavigating)")
+                                        CrashLogger.log("MapView: Map clicked at ${point.latitude}, ${point.longitude} (previewRoutes=${lines.size}, navigating=$currentIsNavigating)")
 
                                         // Prüfe ob in der Nähe eines POI geklickt wurde (distanzbasiert)
                                         if (currentPois.isNotEmpty()) {
@@ -193,22 +308,13 @@ fun MapViewComposable(
                                             }
                                         }
 
-                                        // Prüfe ob Alternative Route geklickt wurde (vor Navigation)
-                                        if (!currentIsNavigating && routeNow?.alternatives?.isNotEmpty() == true && altClick != null) {
-                                            val clickedLatLng = LatLng(point.latitude, point.longitude)
-                                            // Finde nächste Alternative (Mindestentfernung zur Route-Linie)
-                                            val clickedAltIndex = findClickedAlternativeRoute(
-                                                clickedLatLng,
-                                                routeNow.alternatives,
-                                                routeNow.geometry,
-                                                map.cameraPosition.zoom
-                                            )
-                                            if (clickedAltIndex != null) {
-                                                CrashLogger.log("MapView: Alternative route $clickedAltIndex clicked")
-                                                altClick.invoke(clickedAltIndex)
+                                        // Vorschau: Tipp auf graue Linie oder Badge wählt die Route
+                                        if (!currentIsNavigating && lines.isNotEmpty() && altClick != null) {
+                                            val hit = findClickedPreviewRoute(LatLng(point.latitude, point.longitude), lines, map.cameraPosition.zoom)
+                                            if (hit != null) {
+                                                CrashLogger.log("MapView: Vorschau-Route $hit geklickt")
+                                                altClick.invoke(hit)
                                                 return@addOnMapClickListener true
-                                            } else {
-                                                CrashLogger.log("MapView: Click not within tolerance of any alternative route")
                                             }
                                         }
 
@@ -234,50 +340,92 @@ fun MapViewComposable(
             try {
                 val map = mapLibreMap
                 if (map != null && isMapReady) {
+                    if (gestureListenerAdded.compareAndSet(false, true)) {
+                        map.addOnCameraMoveStartedListener { reason ->
+                            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                                // Freier Modus: laufende Folge-/Übergangs-Animation sofort stoppen
+                                if (currentIsNavigating) map.cancelTransitions()
+                                camState.onGesture(android.os.SystemClock.uptimeMillis())
+                            }
+                        }
+                        map.addOnCameraMoveListener { camState.onCameraMove(android.os.SystemClock.uptimeMillis()) }
+                    }
+                    cameraTick  // Lesen = Recompose-Abhängigkeit für den Rückkehr-Timer
+                    // ÖPNV-Verbindung zählt wie eine Route: kein Mitführen nach Navigationsende (die Kamera zeigt die Verbindung)
+                    camState.onUpdate(isNavigating, route != null || transitItinerary != null)
                     // Kamera auf aktuelle Position zentrieren (nur beim ersten Mal oder bei Navigation)
-                    if (currentLocation != null) {
+                    if (currentLocation != null && posePlan != null) {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        // Kamera läuft synchron mit dem Marker auf dasselbe Ziel (Position + Bearing)
+                        val followMs = posePlan.remainingMs(now).toInt()
                         if (isNavigating) {
-                            val pos = org.maplibre.android.geometry.LatLng(
-                                currentLocation.lat,
-                                currentLocation.lng
-                            )
+                            val pos = org.maplibre.android.geometry.LatLng(posePlan.end.lat, posePlan.end.lng)
                             // Dynamischer Zoom basierend auf Geschwindigkeit und Distanz zum nächsten Manöver
-                            val dynamicZoom = calculateDynamicZoom(speed, distanceToNextManeuver)
+                            val dynamicZoom = if (travelMode == TravelMode.WALK) NavCameraState.WALK_ZOOM
+                                else calculateDynamicZoom(speed, distanceToNextManeuver)
 
                             // Zoom nur aktualisieren wenn Differenz > 0.3 (verhindert Flackern)
                             if (kotlin.math.abs(dynamicZoom - stableZoom) > 0.3) {
                                 stableZoom = dynamicZoom
                             }
 
-                            // easeCamera statt animateCamera: verhindert "Durchschieben"
-                            // und arbeitet besser mit dem Marker-Animator zusammen
-                            map.easeCamera(
-                                CameraUpdateFactory.newCameraPosition(
+                            if (camState.follow(now, map.cameraPosition.zoom, distanceToNextManeuver, speed)) {
+                                val w = mapView?.width ?: 0
+                                val h = mapView?.height ?: 0
+                                val update = CameraUpdateFactory.newCameraPosition(
                                     CameraPosition.Builder()
                                         .target(pos)
                                         .zoom(stableZoom)
-                                        .bearing(bearing.toDouble())  // Karte in Fahrtrichtung
-                                        .tilt(60.0)  // Stärkerer Tilt für bessere 3D-Ansicht
+                                        .bearing(posePlan.bearing.toDouble())  // Karte in Fahrtrichtung, = Marker-Rotation
+                                        .tilt(NavCameraState.tiltDeg(travelMode))  // Auto/Rad: starker Tilt für die 3D-Ansicht
+                                        // Pfeil in die freie Karte über dem Panel — immer ausdrücklich (followPadding)
+                                        .padding(NavCameraState.followPadding(w, h, obstructed(h), travelMode == TravelMode.WALK, (64 * dpPx).toInt()))
                                         .build()
-                                ),
-                                1000,  // Gleiche Dauer wie Marker-Animation
-                                false  // Nicht abbrechbar durch Gesten
+                                )
+                                if (camState.snapPending) {
+                                    // Start / Rückkehr: einmal kurz und zügig statt der 1-s-Folge-Animation,
+                                    // die bei jedem Update neu startet und so nur langsam heranschleicht
+                                    camState.snapPending = false
+                                    val ms = NavCameraState.snapDurationMs(
+                                        map.cameraPosition.target?.distanceTo(pos) ?: Double.MAX_VALUE
+                                    )
+                                    if (ms == 0) map.moveCamera(update) else map.easeCamera(update, ms, true)
+                                    camState.snapUntilMs = now + ms
+                                } else if (now >= camState.snapUntilMs) {
+                                    // Linear bis zum nächsten Fix (= Marker-Animation): Updates gehen nahtlos ineinander über.
+                                    // Gesten brechen das ab (cancelTransitions im Listener) und schalten in den freien Modus.
+                                    if (followMs == 0) map.moveCamera(update) else map.easeCamera(update, followMs, false)
+                                }
+                            }
+                        } else if (camState.followAfterNav && route == null) {
+                            // Nach "Ziel erreicht" weiter mitfahren (Parkplatzsuche), bis der
+                            // Nutzer die Karte selbst bewegt — sonst fährt der Marker aus dem Bild.
+                            // ohne Panel wieder ohne Rand (sonst bliebe der der Fahransicht stehen)
+                            val update = CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(org.maplibre.android.geometry.LatLng(posePlan.end.lat, posePlan.end.lng))
+                                    .padding(0.0, 0.0, 0.0, 0.0)
+                                    .build()
                             )
+                            if (followMs == 0) map.moveCamera(update) else map.easeCamera(update, followMs, false)
                         } else if (!hasCenteredOnLocation) {
                             // Einmalig auf Standort zentrieren beim App-Start
                             val pos = org.maplibre.android.geometry.LatLng(
                                 currentLocation.lat,
                                 currentLocation.lng
                             )
-                            map.animateCamera(
-                                CameraUpdateFactory.newCameraPosition(
-                                    CameraPosition.Builder()
-                                        .target(pos)
-                                        .zoom(15.0)
-                                        .build()
-                                ),
-                                1000
+                            // Weiter Sprung (z.B. von der Deutschland-Ansicht) direkt, sonst kurz animiert
+                            val update = CameraUpdateFactory.newCameraPosition(
+                                CameraPosition.Builder()
+                                    .target(pos)
+                                    .zoom(15.0)
+                                    .padding(0.0, 0.0, 0.0, 0.0)
+                                    .build()
                             )
+                            val ms = NavCameraState.snapDurationMs(
+                                map.cameraPosition.target?.distanceTo(pos) ?: Double.MAX_VALUE
+                            )
+                            if (ms == 0) map.moveCamera(update) else map.animateCamera(update, ms)
                             hasCenteredOnLocation = true
                         }
                     }
@@ -314,6 +462,17 @@ fun MapViewComposable(
                 CrashLogger.logError("MapView", "Remove observer failed", e)
             }
         }
+    }
+
+    // Kompass-Knopf: mit dem Standardrand läge er bei randloser Darstellung unter der Statusleiste und wäre nicht
+    // zu treffen. Fester Platz am rechten Rand unter Statusleiste und Suchleiste (bzw. Debug-Knopf/Zwischenziel
+    // oben rechts) und über dem Debug-Knopf in Bildschirmmitte; rechts neben Notch/Navigationsleiste des Querformats.
+    // Wo der Debug-Knopf dort liegt (oben rechts, oder bei wenig Höhe bis an den Kompass heran), rückt er links neben ihn.
+    val screenHeightPx = (LocalConfiguration.current.screenHeightDp * dpPx).toInt()
+    LaunchedEffect(isMapReady, statusBarPx, safeEndPx, screenHeightPx, fabOnTop, fabDropPx) {
+        if (!isMapReady) return@LaunchedEffect
+        val (top, end) = NavCameraState.compassMargins(statusBarPx, safeEndPx, dpPx, screenHeightPx, fabOnTop, fabDropPx)
+        mapLibreMap?.uiSettings?.setCompassMargins(0, top, end, 0)
     }
 
     // Style-Wechsel bei Änderung (Theme oder Settings)
@@ -393,23 +552,8 @@ fun MapViewComposable(
     }
 
     // Ego-Marker Animation State
-    var animatedLocation by remember { mutableStateOf<LatLng?>(null) }
-    var animatedRotation by remember { mutableFloatStateOf(0f) }
-    var lastKnownBearing by remember { mutableFloatStateOf(0f) }
     var markerAnimator by remember { mutableStateOf<ValueAnimator?>(null) }
     var isMarkerSetup by remember { mutableStateOf(false) }
-
-    // Letzte bekannte Bearing speichern wenn Geschwindigkeit > 5 km/h
-    // So bleibt der Pfeil in Fahrtrichtung auch beim Stillstand
-    LaunchedEffect(speed, bearing) {
-        if (speed > 1.39f) {  // 5 km/h = 1.39 m/s
-            lastKnownBearing = bearing
-        }
-    }
-
-    // Ego-Marker Rotation: Ab 5 km/h GPS-Bearing nutzen, sonst letzte bekannte Bearing
-    // Das verhindert dass der Pfeil bei Stillstand (Ampel) wild dreht
-    val effectiveRotation = if (speed > 1.39f) bearing else lastKnownBearing
 
     // Standort-Marker Setup (nur einmal beim Theme-Wechsel)
     val positionArrowColor = if (isDarkTheme) Color.WHITE else Color.BLACK
@@ -472,8 +616,8 @@ fun MapViewComposable(
                     style.addLayer(locationLayer)
 
                     isMarkerSetup = true
-                    animatedLocation = initialLocation
-                    animatedRotation = effectiveRotation
+                    shownPose.pos = initialLocation
+                    shownPose.rotation = effectiveRotation
 
                 } catch (e: Exception) {
                     CrashLogger.logError("MapView", "Location marker setup failed", e)
@@ -484,42 +628,40 @@ fun MapViewComposable(
         }
     }
 
-    // Flüssige Animation bei neuer GPS-Position
-    LaunchedEffect(currentLocation, effectiveRotation) {
+    // Flüssige Animation bei neuer GPS-Position: von der angezeigten Pose auf die Prognose (posePlan),
+    // gleiche Dauer wie die Kamera-Folge-Animation
+    LaunchedEffect(posePlan, isMarkerSetup) {
         if (!isMapReady || !isMarkerSetup) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
-        val newLocation = currentLocation ?: return@LaunchedEffect
-        val oldLocation = animatedLocation ?: newLocation
+        val plan = posePlan ?: return@LaunchedEffect
 
         // Laufende Animation abbrechen
         markerAnimator?.cancel()
 
         // Rotation interpolieren (kürzesten Weg)
-        val startRotation = animatedRotation
-        val endRotation = effectiveRotation
-        var rotationDiff = endRotation - startRotation
+        val startRotation = shownPose.rotation
+        var rotationDiff = plan.bearing - startRotation
         if (rotationDiff > 180) rotationDiff -= 360
         else if (rotationDiff < -180) rotationDiff += 360
 
-        // Neue Animation starten (1 Sekunde, passend zum GPS-Update-Intervall)
         markerAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 1000L
+            duration = plan.remainingMs(android.os.SystemClock.uptimeMillis())
             interpolator = LinearInterpolator()
 
             addUpdateListener { animator ->
                 val fraction = animator.animatedValue as Float
 
                 // Position linear interpolieren
-                val interpLat = oldLocation.lat + (newLocation.lat - oldLocation.lat) * fraction
-                val interpLng = oldLocation.lng + (newLocation.lng - oldLocation.lng) * fraction
+                val interpLat = plan.start.lat + (plan.end.lat - plan.start.lat) * fraction
+                val interpLng = plan.start.lng + (plan.end.lng - plan.start.lng) * fraction
 
                 // Rotation interpolieren
                 var interpRotation = startRotation + rotationDiff * fraction
                 while (interpRotation < 0) interpRotation += 360
                 while (interpRotation >= 360) interpRotation -= 360
 
-                animatedLocation = LatLng(interpLat, interpLng)
-                animatedRotation = interpRotation
+                shownPose.pos = LatLng(interpLat, interpLng)
+                shownPose.rotation = interpRotation
 
                 // GeoJSON Source aktualisieren für flüssige Bewegung
                 try {
@@ -558,7 +700,7 @@ fun MapViewComposable(
     }
 
     // Route zeichnen (mit Traffic-Farben wenn verfügbar)
-    LaunchedEffect(route, isMapReady, styleVersion, isDarkTheme) {
+    LaunchedEffect(route, isNavigating, previewLines, rerouteOffer, isMapReady, styleVersion, isDarkTheme) {
         if (!isMapReady) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
 
@@ -579,8 +721,13 @@ fun MapViewComposable(
                     } catch (e: Exception) {
                         // Layer existiert nicht
                     }
+                    // Immer, auch ohne neue Alternativen / ohne Route (sonst blieben graue Linien stehen)
+                    removeAlternativeLayers(style)
 
-                    if (route != null && route.geometry.isNotEmpty()) {
+                    // Vorschau: gewählte Route kräftig (evtl. eine Alternative), andere nur abweichend grau
+                    val shown = previewLines.firstOrNull { it.selected }?.route ?: route
+                    if (shown != null && shown.geometry.isNotEmpty()) {
+                        val route = shown
                         // Traffic-Segmente zeichnen wenn vorhanden
                         if (route.trafficSegments.isNotEmpty()) {
                             drawTrafficRoute(style, route, isDarkTheme)
@@ -610,49 +757,22 @@ fun MapViewComposable(
                                     PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
                                     PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
                                 )
+                                // Luftlinie zum Ziel (zu Fuß ohne Route): gestrichelt — sie ist kein Weg
+                                if (route.beeline) setProperties(PropertyFactory.lineDasharray(arrayOf(1.5f, 2f)))
                             }
                             style.addLayer(lineLayer)
                             CrashLogger.log("MapView: Route drawn with ${route.geometry.size} points (no traffic data)")
                         }
 
-                        // Alternative Routen zeichnen
-                        // Bei Routenübersicht: Komplette Routen mit +X Min
-                        // Bei Navigation: Nur abweichende Teile
-                        if (route.alternatives.isNotEmpty()) {
-                            drawAlternativeRoutes(style, route, isDarkTheme, isNavigating)
-                        }
+                        // Vorschau: andere Routen nur abweichend grau + Badges; Fahrt: keine grauen Linien, nur Angebot (grün)
+                        if (previewLines.isNotEmpty()) drawPreviewLines(style, previewLines, isDarkTheme)
+                        if (isNavigating && rerouteOffer != null) drawRerouteOffer(style, rerouteOffer, isDarkTheme)
 
                         // Location-Layer nach oben bringen (über Route)
-                        bringLocationLayerToTop(style, animatedRotation)
+                        bringLocationLayerToTop(style, shownPose.rotation)
 
                         // Kamera auf Route zentrieren
-                        if (!isNavigating && route.geometry.size >= 2) {
-                            try {
-                                val bounds = LatLngBounds.Builder()
-                                var validPoints = 0
-                                route.geometry.forEach { point ->
-                                    // Nur gültige Koordinaten hinzufügen
-                                    if (point.lat >= -90 && point.lat <= 90 &&
-                                        point.lng >= -180 && point.lng <= 180) {
-                                        bounds.include(
-                                            org.maplibre.android.geometry.LatLng(point.lat, point.lng)
-                                        )
-                                        validPoints++
-                                    }
-                                }
-                                if (validPoints >= 2) {
-                                    map.animateCamera(
-                                        CameraUpdateFactory.newLatLngBounds(
-                                            bounds.build(),
-                                            100
-                                        ),
-                                        1000
-                                    )
-                                }
-                            } catch (e: Exception) {
-                                CrashLogger.logError("MapView", "Camera bounds animation failed", e)
-                            }
-                        }
+                        if (!isNavigating && route.geometry.size >= 2) fitPreview(map, route)
                     }
                 } catch (e: Exception) {
                     CrashLogger.logError("MapView", "Route drawing failed", e)
@@ -661,6 +781,53 @@ fun MapViewComposable(
         } catch (e: Exception) {
             CrashLogger.logError("MapView", "getStyle failed in LaunchedEffect", e)
         }
+    }
+
+    // ÖPNV-Verbindung: Fahrten in Linienfarbe, Fußwege gestrichelt, Ein-/Ausstiege (TransitMapLayers); null räumt ab.
+    // Nach der Route gezeichnet (liegt darüber), nach einem Stilwechsel neu (styleVersion).
+    var fittedTransit by remember { mutableStateOf<TransitItinerary?>(null) }
+    LaunchedEffect(transitItinerary, isNavigating, transitFit, isMapReady, styleVersion, isDarkTheme) {
+        if (!isMapReady) return@LaunchedEffect
+        val map = mapLibreMap ?: return@LaunchedEffect
+        try {
+            map.getStyle { style ->
+                try {
+                    if (transitItinerary == null) {
+                        TransitMapLayers.clear(style)
+                        // der Ausschnitt der Verbindung ließ Platz fürs Panel: ohne sie wieder ohne Rand
+                        if (fittedTransit != null && !isNavigating) map.easeCamera(CameraUpdateFactory.paddingTo(0.0, 0.0, 0.0, 0.0), 300)
+                        fittedTransit = null
+                        return@getStyle
+                    }
+                    TransitMapLayers.show(style, transitItinerary, isDarkTheme)
+                    bringLocationLayerToTop(style, shownPose.rotation)
+                    // Kamera auf die Verbindung: bei einer anderen Verbindung (nicht bei jeder Live-Auffrischung) und nach
+                    // einem Fußweg der Begleitung — nicht, während die Fußweg-Führung die Kamera mitführt
+                    if (isNavigating) fittedTransit = null
+                    val last = fittedTransit
+                    // am Ziel ([transitFit] = false) bleibt die Kamera, wo sie nach dem Fußweg steht
+                    if (!isNavigating && transitFit && transitItinerary.legs.sumOf { it.geometry.size } >= 2 &&
+                        (last == null || last.startTime != transitItinerary.startTime || !last.sameConnectionAs(transitItinerary))) {
+                        fittedTransit = transitItinerary
+                        fitTransit(map, transitItinerary)
+                    }
+                } catch (e: Exception) {
+                    CrashLogger.logError("MapView", "Transit layers failed", e)
+                }
+            }
+        } catch (e: Exception) {
+            CrashLogger.logError("MapView", "getStyle failed for transit", e)
+        }
+    }
+
+    // Das Panel wird erst nach Route bzw. Verbindung vermessen und ändert seine Größe (Liste geladen, Zeitleiste auf/zu,
+    // Hoch-/Querformat): den Ausschnitt dann neu in die freie Karte einpassen — nur bei deutlicher Änderung, eine Zeile
+    // mehr im Panel verschiebt die Karte nicht. Die Fahransicht liest das Maß ohnehin bei jedem Schritt (followPadding).
+    LaunchedEffect(obstruction, isMapReady) {
+        val map = mapLibreMap ?: return@LaunchedEffect
+        if (!isMapReady || isNavigating || obstruction == null || !obstruction.differsFrom(fittedWith[0], (48 * dpPx).toInt())) return@LaunchedEffect
+        if (route != null && route.geometry.size >= 2) fitPreview(map, route)
+        else if (transitItinerary != null && transitFit && fittedTransit != null) fitTransit(map, transitItinerary)
     }
 
     // Ziel-Marker zeichnen - Farbe passt sich an Theme an
@@ -720,6 +887,8 @@ fun MapViewComposable(
                             )
                         }
                         style.addLayer(destLayer)
+                        // Bei Ankunft liegt der Ziel-Marker auf der eigenen Position -> Ego-Marker wieder nach oben
+                        bringLocationLayerToTop(style, shownPose.rotation)
                     }
                 } catch (e: Exception) {
                     CrashLogger.logError("MapView", "Destination marker failed", e)
@@ -881,6 +1050,7 @@ fun MapViewComposable(
                             style.addLayer(cheapestLayer)
                         }
 
+                        bringLocationLayerToTop(style, shownPose.rotation)
                         CrashLogger.log("MapView: Drew ${filteredPois.size} POI markers, cheapest: ${cheapestPoi?.name}")
 
                         // Kamera auf Route + POIs zoomen (wenn nicht navigierend)
@@ -1139,83 +1309,44 @@ private fun createPriceLabelBitmap(price: Double, isCheapest: Boolean, isDarkThe
     return bitmap
 }
 
-/**
- * Erstellt ein Bitmap mit Zeit-Differenz-Label für alternative Routen
- * Weißer Text auf halbtransparentem dunklen Hintergrund für gute Lesbarkeit
- */
-private fun createTimeDiffBitmap(diffMinutes: Int, isDarkTheme: Boolean): Bitmap {
-    val text = if (diffMinutes > 0) "+$diffMinutes Min" else "$diffMinutes Min"
-
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 32f
-        typeface = Typeface.DEFAULT_BOLD
-        color = Color.WHITE
-    }
-
-    val textBounds = Rect()
-    paint.getTextBounds(text, 0, text.length, textBounds)
-
-    val padding = 12
-    val width = textBounds.width() + padding * 2
-    val height = textBounds.height() + padding * 2
-
+/** Badge an einer Route: Dauer groß, darunter [sub] („+7 min“). Gewählte Route invertiert, Angebot mit [bg]. */
+private fun createRouteBadgeBitmap(main: String, sub: String?, selected: Boolean, isDarkTheme: Boolean, bg: Int? = null): Bitmap {
+    val fg = if (bg != null) Color.WHITE else if (selected) MapColors.labelBackground(isDarkTheme) else MapColors.labelText(isDarkTheme)
+    val back = bg ?: if (selected) MapColors.labelText(isDarkTheme) else MapColors.labelBackground(isDarkTheme)
+    val big = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 34f; typeface = Typeface.DEFAULT_BOLD; color = fg }
+    val small = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 24f; typeface = Typeface.DEFAULT; color = fg }
+    val bb = Rect().also { big.getTextBounds(main, 0, main.length, it) }
+    val sb = Rect().also { if (sub != null) small.getTextBounds(sub, 0, sub.length, it) }
+    val pad = 12
+    val gap = if (sub != null) 6 else 0
+    val width = maxOf(bb.width(), sb.width()) + pad * 2
+    val height = bb.height() + sb.height() + gap + pad * 2
     val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
-
-    // Schwarzer Hintergrund für gute Lesbarkeit auf jeder Karte
-    val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E0000000")  // 88% opak schwarz
-        style = Paint.Style.FILL
-    }
-    canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), 8f, 8f, bgPaint)
-
-    // Text
-    canvas.drawText(
-        text,
-        padding.toFloat(),
-        height.toFloat() - padding + 2,
-        paint
-    )
-
+    canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), 10f, 10f,
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { color = back; style = Paint.Style.FILL })
+    canvas.drawRoundRect(1f, 1f, width - 1f, height - 1f, 10f, 10f,
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { color = MapColors.labelBorder(isDarkTheme); style = Paint.Style.STROKE; strokeWidth = 2f })
+    canvas.drawText(main, (width - bb.width()) / 2f - bb.left, pad.toFloat() - bb.top, big)
+    if (sub != null) canvas.drawText(sub, (width - sb.width()) / 2f - sb.left, (pad + bb.height() + gap - sb.top).toFloat(), small)
     return bitmap
 }
 
-/**
- * Findet welche Alternative Route geklickt wurde (wenn überhaupt).
- * Gibt Index zurück oder null wenn keine Alternative in Klick-Nähe.
- */
-private fun findClickedAlternativeRoute(
-    clickPoint: LatLng,
-    alternatives: List<AlternativeRoute>,
-    mainRouteGeometry: List<LatLng>,
-    zoomLevel: Double
-): Int? {
-    // Zoom-abhängige Toleranz — bei Übersichts-Zoom sind sichtbare Routen optisch nah,
-    // ein "fingerbreiter" Klick deckt mehrere hundert Meter ab.
-    val clickTolerance = when {
+/** Index der getippten (nicht gewählten) Vorschau-Route: nahe ihrer grauen Linie oder ihres Badges. */
+private fun findClickedPreviewRoute(click: LatLng, lines: List<PreviewLine>, zoomLevel: Double): Int? {
+    val tol = when {
         zoomLevel >= 15 -> 120.0
         zoomLevel >= 13 -> 250.0
         zoomLevel >= 11 -> 500.0
         else -> 1000.0
     }
-
-    val distToMain = minDistanceToRoute(clickPoint, mainRouteGeometry)
-    if (distToMain < clickTolerance * 0.5) {
-        return null
-    }
-
-    var minDist = Double.MAX_VALUE
-    var closestIndex: Int? = null
-
-    alternatives.forEachIndexed { index, alt ->
-        val dist = minDistanceToRoute(clickPoint, alt.geometry)
-        if (dist < minDist && dist < clickTolerance) {
-            minDist = dist
-            closestIndex = index
-        }
-    }
-
-    return closestIndex
+    val selected = lines.firstOrNull { it.selected } ?: return null
+    val dSel = minDistanceToRoute(click, selected.route.geometry)
+    return lines.filter { !it.selected }.map { l ->
+        val dLine = l.segments.minOfOrNull { minDistanceToRoute(click, it) } ?: Double.MAX_VALUE
+        val dBadge = l.badgePoint?.let { click.distanceTo(it) } ?: Double.MAX_VALUE
+        l.index to minOf(dLine, dBadge)
+    }.filter { (_, d) -> d < tol && d < dSel }.minByOrNull { it.second }?.first
 }
 
 /**
@@ -1375,112 +1506,83 @@ private fun drawTrafficRoute(style: Style, route: Route, isDarkTheme: Boolean) {
  * - Route-Übersicht (nicht navigierend): Komplette Routen mit +X Min Badge in Mitte
  * - Während Navigation: Nur abweichende Teile mit Badge am Abzweigpunkt
  */
-private fun drawAlternativeRoutes(style: Style, route: Route, isDarkTheme: Boolean, isNavigating: Boolean) {
-    // Alte Alternative-Layer und Icons entfernen
-    for (i in 0 until 5) {
-        try {
-            style.removeLayer("alternative-layer-$i")
-            style.removeSource("alternative-source-$i")
-            style.removeLayer("alternative-badge-layer-$i")
-            style.removeSource("alternative-badge-source-$i")
-            style.removeImage("alt-badge-$i")
-        } catch (e: Exception) { /* ignorieren */ }
+private val ALT_LAYERS = listOf("alt-badge-sel-layer", "alt-badge-layer", "alt-line-layer", "alt-casing-layer",
+    "offer-badge-layer", "offer-line-layer", "offer-casing-layer")
+private val ALT_SOURCES = listOf("alt-badge-sel-source", "alt-badge-source", "alt-line-source", "offer-badge-source", "offer-line-source")
+
+/** Alle Alternativ-/Angebots-Layer weg — am Anfang jedes Route-Effekts, auch ohne Route. */
+private fun removeAlternativeLayers(style: Style) {
+    try {
+        ALT_LAYERS.forEach { style.removeLayer(it) }
+        ALT_SOURCES.forEach { style.removeSource(it) }
+        (0 until 4).forEach { style.removeImage("alt-badge-$it") }
+        style.removeImage("offer-badge")
+    } catch (e: Exception) {
+        CrashLogger.logError("MapView", "removeAlternativeLayers failed", e)
     }
+}
 
-    route.alternatives.forEachIndexed { index, alt ->
-        // Bei Routenübersicht: Komplette Alternative zeigen
-        // Bei Navigation: Nur abweichenden Teil zeigen
-        val geometryToShow = if (isNavigating) alt.divergingGeometry else alt.geometry
+private fun multiLineGeoJson(lines: List<List<LatLng>>): String =
+    """{"type":"Feature","geometry":{"type":"MultiLineString","coordinates":[${
+        lines.filter { it.size >= 2 }.joinToString(",") { l -> "[" + l.joinToString(",") { "[${it.lng},${it.lat}]" } + "]" }
+    }]}}"""
 
-        if (geometryToShow.size >= 2) {
-            val coords = geometryToShow.joinToString(",") { "[${it.lng},${it.lat}]" }
-            val geoJson = """
-                {
-                    "type": "Feature",
-                    "geometry": {
-                        "type": "LineString",
-                        "coordinates": [$coords]
-                    }
-                }
-            """.trimIndent()
+private fun pointsGeoJson(points: List<Pair<LatLng, String>>): String =
+    """{"type":"FeatureCollection","features":[${
+        points.joinToString(",") { (p, icon) -> """{"type":"Feature","geometry":{"type":"Point","coordinates":[${p.lng},${p.lat}]},"properties":{"icon":"$icon"}}""" }
+    }]}"""
 
-            val source = GeoJsonSource("alternative-source-$index", geoJson)
-            style.addSource(source)
-
-            // Grau, semi-transparent
-            val altColor = if (isDarkTheme) Color.LTGRAY else Color.DKGRAY
-            val lineLayer = LineLayer("alternative-layer-$index", "alternative-source-$index").apply {
-                if (isNavigating) {
-                    // Während Navigation: transparent, nicht gestrichelt
-                    setProperties(
-                        PropertyFactory.lineColor(altColor),
-                        PropertyFactory.lineWidth(5f),
-                        PropertyFactory.lineOpacity(0.4f),
-                        PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
-                        PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
-                    )
-                } else {
-                    // Route-Übersicht: dicker, durchgezogen
-                    setProperties(
-                        PropertyFactory.lineColor(altColor),
-                        PropertyFactory.lineWidth(5f),
-                        PropertyFactory.lineOpacity(0.5f),
-                        PropertyFactory.lineCap(Property.LINE_CAP_ROUND),
-                        PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)
-                    )
-                }
-            }
-            // Unter der Hauptroute einfügen
-            try {
-                style.addLayerBelow(lineLayer, "route-layer")
-            } catch (e: Exception) {
-                style.addLayer(lineLayer)
-            }
-
-            // Zeit-Badge als Bitmap (SymbolLayer Text funktioniert nicht ohne Fonts im Style)
-            val diffMinutes = (alt.durationDifference / 60).toInt()
-
-            // Badge-Position: Bei Navigation am Abzweigpunkt, sonst in der Mitte der Route
-            val badgePoint = if (isNavigating) {
-                alt.divergePoint
-            } else {
-                // Mitte der alternativen Route
-                val midIndex = geometryToShow.size / 2
-                geometryToShow[midIndex]
-            }
-
-            // Bitmap erstellen und als Icon registrieren
-            val badgeIconName = "alt-badge-$index"
-            val badgeBitmap = createTimeDiffBitmap(diffMinutes, isDarkTheme)
-            style.addImage(badgeIconName, badgeBitmap)
-
-            val badgeGeoJson = """
-                {
-                    "type": "Feature",
-                    "geometry": {
-                        "type": "Point",
-                        "coordinates": [${badgePoint.lng}, ${badgePoint.lat}]
-                    }
-                }
-            """.trimIndent()
-
-            val badgeSource = GeoJsonSource("alternative-badge-source-$index", badgeGeoJson)
-            style.addSource(badgeSource)
-
-            val badgeLayer = SymbolLayer("alternative-badge-layer-$index", "alternative-badge-source-$index").apply {
-                setProperties(
-                    PropertyFactory.iconImage(badgeIconName),
-                    PropertyFactory.iconAllowOverlap(true),
-                    PropertyFactory.iconIgnorePlacement(true)
-                )
-            }
-            style.addLayer(badgeLayer)
-        }
+/** Linie mit Kontur, unter der Hauptroute (Z: Alternativen < Hauptroute < Verkehr < Badges < Puck). */
+private fun addCasedLine(style: Style, prefix: String, lines: List<List<LatLng>>, color: Int, casing: Int, width: Float) {
+    if (lines.none { it.size >= 2 }) return
+    style.addSource(GeoJsonSource("$prefix-line-source", multiLineGeoJson(lines)))
+    val casingLayer = LineLayer("$prefix-casing-layer", "$prefix-line-source").withProperties(
+        PropertyFactory.lineColor(casing), PropertyFactory.lineWidth(width + 3f),
+        PropertyFactory.lineCap(Property.LINE_CAP_ROUND), PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND))
+    val lineLayer = LineLayer("$prefix-line-layer", "$prefix-line-source").withProperties(
+        PropertyFactory.lineColor(color), PropertyFactory.lineWidth(width),
+        PropertyFactory.lineCap(Property.LINE_CAP_ROUND), PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND))
+    if (style.getLayer("route-layer") != null) {
+        style.addLayerBelow(casingLayer, "route-layer")
+        style.addLayerAbove(lineLayer, "$prefix-casing-layer")
+    } else {
+        style.addLayer(casingLayer)
+        style.addLayer(lineLayer)
     }
+}
 
-    if (route.alternatives.isNotEmpty()) {
-        CrashLogger.log("MapView: Drew ${route.alternatives.size} alternative routes (navigating=$isNavigating)")
-    }
+private fun addBadgeLayer(style: Style, id: String, points: List<Pair<LatLng, String>>, overlap: Boolean) {
+    if (points.isEmpty()) return
+    style.addSource(GeoJsonSource("$id-source", pointsGeoJson(points)))
+    style.addLayer(SymbolLayer("$id-layer", "$id-source").withProperties(
+        PropertyFactory.iconImage("{icon}"),
+        PropertyFactory.iconAllowOverlap(overlap),
+        PropertyFactory.iconIgnorePlacement(overlap)))
+}
+
+/**
+ * Vorschau: andere Routen nur mit ihrem abweichenden Teil (hellgrau mit Kontur), Badges an jeder Route
+ * (Dauer + Differenz zur schnellsten). Kollidierende Alternativ-Badges blendet MapLibre aus; der der
+ * gewählten Route darf überlappen.
+ */
+private fun drawPreviewLines(style: Style, lines: List<PreviewLine>, isDarkTheme: Boolean) {
+    addCasedLine(style, "alt", lines.filter { !it.selected }.flatMap { it.segments },
+        MapColors.altLine(isDarkTheme), MapColors.altCasing(isDarkTheme), 5f)
+    lines.forEach { l -> style.addImage("alt-badge-${l.index}", createRouteBadgeBitmap(l.badgeMain, l.badgeSub, l.selected, isDarkTheme)) }
+    addBadgeLayer(style, "alt-badge", lines.filter { !it.selected }.mapNotNull { l -> l.badgePoint?.let { it to "alt-badge-${l.index}" } }, overlap = false)
+    addBadgeLayer(style, "alt-badge-sel", lines.filter { it.selected }.mapNotNull { l -> l.badgePoint?.let { it to "alt-badge-${l.index}" } }, overlap = true)
+    CrashLogger.log("MapView: Vorschau ${lines.size} Routen, gewählt ${lines.firstOrNull { it.selected }?.index}")
+}
+
+/** Umleitungs-Angebot: abweichender Teil grün, Badge „−N min“ in seiner Mitte. */
+private fun drawRerouteOffer(style: Style, offer: RerouteOffer, isDarkTheme: Boolean) {
+    val segs = offer.segments.map { it.geometry }
+    addCasedLine(style, "offer", segs, MapColors.offerLine(isDarkTheme), MapColors.altCasing(isDarkTheme), 6f)
+    val at = offer.segments.maxByOrNull { it.lengthM }?.geometry?.let { RouteAlternatives.midpoint(it) } ?: return
+    val minutes = Math.round(offer.savingS / 60.0)
+    style.addImage("offer-badge", createRouteBadgeBitmap("−$minutes min", null, false, isDarkTheme, MapColors.offerLine(isDarkTheme)))
+    addBadgeLayer(style, "offer-badge", listOf(at to "offer-badge"), overlap = true)
+    CrashLogger.log("MapView: Umleitungs-Angebot gezeichnet (${segs.size} Segmente)")
 }
 
 /**

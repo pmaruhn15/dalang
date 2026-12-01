@@ -23,16 +23,18 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun UpdateDialog(
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    repository: UpdateRepository? = null,   // gesetzt = Auto-Angebot beim Start: kein erneuter Check
+    closeLabel: String = "Schließen"
 ) {
     val context = LocalContext.current
-    val updateRepository = remember { UpdateRepository(context) }
+    val updateRepository = remember { repository ?: UpdateRepository(context) }
     val status by updateRepository.status.collectAsState()
     val scope = rememberCoroutineScope()
 
     // Beim Öffnen automatisch nach Updates suchen
     LaunchedEffect(Unit) {
-        updateRepository.checkForUpdates()
+        if (repository == null) updateRepository.checkForUpdates()
     }
 
     Dialog(onDismissRequest = {
@@ -151,7 +153,7 @@ fun UpdateDialog(
                     ),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Schließen")
+                    Text(closeLabel)
                 }
             }
         }

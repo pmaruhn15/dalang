@@ -11,6 +11,8 @@ import de.dalang.nav.util.CrashLogger
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 class LocationProvider(private val context: Context) {
 
@@ -73,7 +75,8 @@ class LocationProvider(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    fun locationUpdates(intervalMs: Long = 1000L, useNetworkProvider: Boolean = true): Flow<Location> = callbackFlow {
+    /** @param intervalMs Abstand der Fixes; eine Änderung wirkt auf die laufende Anmeldung, ohne Lücke */
+    fun locationUpdates(intervalMs: StateFlow<Long>, useNetworkProvider: Boolean = true): Flow<Location> = callbackFlow {
         CrashLogger.log("LocationProvider: Starting location updates (network=$useNetworkProvider)")
 
         val manager = locationManager
@@ -106,7 +109,8 @@ class LocationProvider(private val context: Context) {
             }
         }
 
-        try {
+        fun request(ms: Long) {
+          try {
             // GPS Provider für höchste Genauigkeit
             val gpsEnabled = try {
                 manager.isProviderEnabled(LocationManager.GPS_PROVIDER)
@@ -115,13 +119,17 @@ class LocationProvider(private val context: Context) {
                 false
             }
 
-            if (gpsEnabled) {
+            // Auch bei abgeschaltetem GPS anmelden: die Anmeldung bleibt bestehen und liefert, sobald es eingeschaltet
+            // wird — mit dem dann gültigen Intervall, auch wenn es sich in der Zwischenzeit geändert hat.
+            run {
                 try {
-                    CrashLogger.log("LocationProvider: Requesting GPS updates")
+                    CrashLogger.log("LocationProvider: Requesting GPS updates ($ms ms, GPS ${if (gpsEnabled) "an" else "aus"})")
+                    // minDistance 0: auch im Stand jede Sekunde ein Fix. Sonst sieht eine rote Ampel
+                    // für die Tunnel-Erkennung (RouteProgress.deadReckon) wie GPS-Ausfall aus.
                     manager.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
-                        intervalMs,
-                        1f,
+                        ms,
+                        0f,
                         listener,
                         Looper.getMainLooper()
                     )
@@ -143,7 +151,7 @@ class LocationProvider(private val context: Context) {
                     CrashLogger.log("LocationProvider: Requesting Network updates")
                     manager.requestLocationUpdates(
                         LocationManager.NETWORK_PROVIDER,
-                        intervalMs,
+                        ms,
                         5f,
                         listener,
                         Looper.getMainLooper()
@@ -161,8 +169,13 @@ class LocationProvider(private val context: Context) {
         } catch (e: Exception) {
             CrashLogger.logError("LocationProvider", "Location updates setup failed", e)
             close(e)
-            return@callbackFlow
+          }
         }
+
+        // Erste Anmeldung und jeder Takt-Wechsel: dieselbe Anforderung mit neuem Intervall. Eine zweite Anforderung auf
+        // denselben Listener ersetzt die erste, der Empfänger läuft dabei durch — ab- und wieder anmelden hielte ihn an,
+        // und bis zum ersten Fix danach vergingen Sekunden.
+        launch { intervalMs.collect { request(it) } }
 
         awaitClose {
             CrashLogger.log("LocationProvider: Stopping location updates")
@@ -175,6 +188,20 @@ class LocationProvider(private val context: Context) {
     }
 
     companion object {
+        const val MAX_FIX_AGE_MS = 30_000L
+        const val MAX_FIX_ACCURACY_M = 100f
+
+        /**
+         * Taugt der Fix als Routen-Start? getLastKnownLocation kann im GPS-only-Betrieb (Geräte ohne
+         * Play Services) eine veraltete Position liefern.
+         */
+        fun isFreshFix(ageMs: Long, accuracyM: Float?): Boolean =
+            ageMs in 0..MAX_FIX_AGE_MS && (accuracyM == null || accuracyM <= MAX_FIX_ACCURACY_M)
+
+        /** Alter eines Fixes in ms (Monotonuhr, unabhängig von Uhrzeit-Korrekturen). */
+        fun ageMs(location: Location): Long =
+            (android.os.SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
+
         fun hasLocationPermission(context: Context): Boolean {
             return try {
                 val result = context.checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==

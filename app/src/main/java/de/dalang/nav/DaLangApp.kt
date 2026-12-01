@@ -33,6 +33,16 @@ class DaLangApp : Application() {
             CrashLogger.logError("DaLangApp", "HereConfig init failed", e)
         }
 
+        // Nicht im :crash-Prozess (CrashActivity) — sonst flushen zwei Prozesse dieselbe Queue
+        val isMainProcess = android.app.Application.getProcessName() == packageName
+        if (isMainProcess) try { de.dalang.nav.util.DebugUpload.init(this) } catch (e: Exception) {
+            CrashLogger.logError("DaLangApp", "DebugUpload init failed", e)
+        }
+
+        if (isMainProcess) try { de.dalang.nav.util.TripRecorder.recoverIncomplete(this) } catch (e: Exception) {
+            CrashLogger.logError("DaLangApp", "TripRecorder recover failed", e)
+        }
+
         // MapLibre MUSS vor jeder View initialisiert werden
         try {
             CrashLogger.log("DaLangApp: Initializing MapLibre")
@@ -46,6 +56,19 @@ class DaLangApp : Application() {
             createNotificationChannel()
         } catch (e: Exception) {
             CrashLogger.logError("DaLangApp", "createNotificationChannel failed", e)
+        }
+
+        // Ist der vorige Prozess in der nativen Piper-Init gestorben → Piper aus, Android-TTS (einmalig melden)
+        if (isMainProcess) try {
+            // Exit-Grund des vorigen Prozesses (API 30+): nur echte Abstürze (4/5) deaktivieren Piper
+            val lastExit = if (Build.VERSION.SDK_INT >= 30) getSystemService(android.app.ActivityManager::class.java)
+                .getHistoricalProcessExitReasons(packageName, 0, 5).firstOrNull { it.processName == packageName } else null  // nicht der :crash-Prozess
+            lastExit?.let { CrashLogger.log("PiperCrashGuard: last exit reason=${it.reason} status=${it.status} desc=${it.description}") }
+            if (de.dalang.nav.tts.PiperCrashGuard.checkOnStartup(de.dalang.nav.settings.SettingsRepository(this), BuildConfig.VERSION_CODE, lastExit?.reason)) {
+                android.widget.Toast.makeText(this, "Piper-Stimme auf diesem Gerät deaktiviert (Absturz) – Android-Stimme aktiv", android.widget.Toast.LENGTH_LONG).show()
+            }
+        } catch (e: Exception) {
+            CrashLogger.logError("DaLangApp", "PiperCrashGuard failed", e)
         }
 
         // Piper TTS wird NICHT beim App-Start initialisiert

@@ -1,6 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+// Tests liegen bewusst NICHT im Repo (privat, mit lokalen Aufzeichnungen). Ordner mit java/ und resources/
+// in local.properties (dalang.testsDir=...) oder Umgebungsvariable DALANG_TESTS_DIR; fehlt er, gibt es keine Tests.
+val dalangTestsDir: File? = run {
+    val props = Properties()
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { props.load(it) }
+    (props.getProperty("dalang.testsDir") ?: System.getenv("DALANG_TESTS_DIR"))
+        ?.let { file(it) }?.takeIf { it.isDirectory }
 }
 
 android {
@@ -20,8 +32,11 @@ android {
         applicationId = "de.dalang.nav"
         minSdk = 29
         targetSdk = 34
-        versionCode = 112
-        versionName = "1.3.11"
+        versionCode = 143
+        versionName = "1.9.0"
+        // Upload-Link aus Env/CI-Secret, steht nicht im Repo; leer = Upload aus
+        buildConfigField("String", "DALANG_DEBUG_UPLOAD_URL", "\"${System.getenv("DALANG_DEBUG_UPLOAD_URL") ?: ""}\"")
+        ndk { abiFilters += "arm64-v8a" }  // nur aktuelle 64-Bit-Geräte → APK deutlich kleiner
     }
 
     buildTypes {
@@ -49,6 +64,30 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
+    }
+
+    // JVM-Unit-Tests: android.util.Log & Co. liefern Defaults statt zu werfen
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.all { test -> dalangTestsDir?.let { test.systemProperty("dalang.testsDir", it.absolutePath) } }
+    }
+
+    sourceSets {
+        getByName("test") {
+            dalangTestsDir?.let {
+                java.srcDir(File(it, "java"))
+                kotlin.srcDir(File(it, "java"))
+                resources.srcDir(File(it, "resources"))
+            }
+        }
+    }
+
+    // AGP 8.2.2 richtet unkomprimierte .so nur auf 4 KB im APK aus; komprimiert + beim Install entpackt
+    // ist 16-KB-tauglich (developer.android.com/guide/practices/page-sizes, "AGP version 8.5 or lower").
+    // ponytail: kostet ~37 MB Installgröße; mit AGP >= 8.5.1 wieder entfernen (dann 16-KB-zipalign nativ).
+    packaging {
+        jniLibs { useLegacyPackaging = true }
     }
 
     composeOptions {
@@ -87,5 +126,9 @@ dependencies {
     // DataStore for preferences
     implementation("androidx.datastore:datastore-preferences:1.0.0")
 
+    testImplementation("junit:junit:4.13.2")
+
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("org.json:json:20231013")  // echtes org.json statt Android-Stub
 }

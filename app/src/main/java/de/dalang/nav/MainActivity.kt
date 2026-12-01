@@ -13,6 +13,8 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -20,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,37 +30,70 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.activity.compose.BackHandler
 import de.dalang.nav.destinations.DestinationsRepository
 import de.dalang.nav.destinations.FavoriteType
 import de.dalang.nav.destinations.SavedDestination
+import de.dalang.nav.navigation.BackAction
+import de.dalang.nav.navigation.askNotificationPermission
 import de.dalang.nav.navigation.LatLng
+import de.dalang.nav.navigation.backAction
 import de.dalang.nav.navigation.Poi
 import de.dalang.nav.navigation.PoiRepository
 import de.dalang.nav.navigation.PoiType
 import de.dalang.nav.navigation.WaypointType
+import de.dalang.nav.navigation.BikeProfile
+import de.dalang.nav.navigation.RouteLoading
+import de.dalang.nav.navigation.VALHALLA_BASE_URL
+import de.dalang.nav.navigation.normalizeValhallaBaseUrl
+import de.dalang.nav.navigation.TravelMode
 import de.dalang.nav.search.SearchResult
 import de.dalang.nav.settings.FuelType
 import de.dalang.nav.settings.SettingsRepository
 import de.dalang.nav.settings.ThemeMode
 import de.dalang.nav.ui.components.FavoriteAddressDialog
 import de.dalang.nav.ui.components.HereSettingsDialog
+import de.dalang.nav.ui.components.MapObstruction
+import de.dalang.nav.ui.components.MapPanel
 import de.dalang.nav.ui.components.MapViewComposable
+import de.dalang.nav.ui.components.NavCameraState
 import de.dalang.nav.ui.components.NavigationPanel
 import de.dalang.nav.ui.components.OfflineMapsDialog
 import de.dalang.nav.ui.components.PoiSelectionDialog
 import de.dalang.nav.ui.components.RecentDestinationsDropdown
+import de.dalang.nav.ui.components.RouteLoadingPanel
 import de.dalang.nav.ui.components.SearchBar
+import de.dalang.nav.ui.components.routePanelAlignment
+import de.dalang.nav.ui.components.AppDialog
 import de.dalang.nav.ui.components.UpdateDialog
+import de.dalang.nav.update.StartupUpdate
+import de.dalang.nav.update.UpdatePolicy
+import de.dalang.nav.update.UpdateStatus
 import de.dalang.nav.ui.theme.DaLangTheme
 import de.dalang.nav.util.CrashLogger
+import de.dalang.nav.transit.TransitPhase
+import de.dalang.nav.ui.transit.RealtimeSettingsDialog
+import de.dalang.nav.ui.transit.TRANSITOUS_SOURCES_URL
+import de.dalang.nav.ui.transit.TransitPanel
+import de.dalang.nav.ui.transit.mapItinerary
+import de.dalang.nav.util.DebugReporter
+import de.dalang.nav.util.DebugUpload
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Stop
 
 class MainActivity : ComponentActivity() {
 
@@ -102,6 +138,14 @@ class MainActivity : ComponentActivity() {
             CrashLogger.logError("MainActivity", "checkLocationPermission failed", e)
         }
 
+        // Dev: adb shell am start -S -n de.dalang.nav/.MainActivity --ed lat <lat> --ed lng <lng> --es name "Ziel"
+        intent?.takeIf { savedInstanceState == null && it.hasExtra("lat") && it.hasExtra("lng") }?.let {
+            viewModel.startNavigationTo(
+                it.getDoubleExtra("lat", 0.0), it.getDoubleExtra("lng", 0.0),
+                it.getStringExtra("name") ?: "Ziel"
+            )
+        }
+
         setContent {
             val isDarkOverride by viewModel.isDarkOverride.collectAsState()
             DaLangTheme(darkThemeOverride = isDarkOverride) {
@@ -140,6 +184,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         CrashLogger.log("MainActivity: onResume")
         try {
+            viewModel.onUiVisible(true)
             if (hasLocationPermission()) {
                 viewModel.startLocationUpdates()
             }
@@ -152,8 +197,9 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         CrashLogger.log("MainActivity: onPause")
         try {
-            // Location updates weiterlaufen lassen wenn Navigation aktiv
-            if (!viewModel.navigationState.value.isNavigating) {
+            viewModel.onUiVisible(false)  // ÖPNV-Begleitung: im Hintergrund seltener GPS in Warte-/Fahrphasen
+            // Location updates weiterlaufen lassen wenn Navigation oder ÖPNV-Begleitung aktiv
+            if (!viewModel.navigationState.value.isNavigating && !viewModel.transit.state.value.companion) {
                 viewModel.stopLocationUpdates()
             }
         } catch (e: Exception) {
@@ -174,6 +220,15 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Drehen des Geräts: die Activity wird dabei nicht neu erzeugt (`configChanges` im Manifest) — Compose legt die Oberfläche
+ * für die neue Lage neu aus, Karte, offene Dialoge und Eingaben bleiben, wie sie sind. So übersteht auch ein gerade
+ * eingetippter Schlüssel (HERE, DB-Zugangsdaten, Upload-Adresse) die Drehung, ohne dass er dafür in den gesicherten
+ * Instanz-Zustand geschrieben werden müsste: der wandert als Bundle zum System, wird dort über den Prozess hinaus
+ * aufbewahrt und kann in Fehlerberichten des Geräts auftauchen. Dort hinein (`rememberSaveable`) kommen nur harmlose
+ * Schalter wie „Dialog ist offen“, damit sie auch die übrigen Neustarts der Activity überstehen (Tag/Nacht-Wechsel,
+ * Schriftgröße); Eingabefelder mit Geheimnissen bleiben bei `remember`.
+ */
 @Composable
 fun DaLangAppContent(viewModel: MainViewModel) {
     val currentLocation by viewModel.currentLocation.collectAsState()
@@ -189,15 +244,64 @@ fun DaLangAppContent(viewModel: MainViewModel) {
     val errorMessage by viewModel.errorMessage.collectAsState()
     val infoMessage by viewModel.infoMessage.collectAsState()
     val isRecalculatingRoute by viewModel.isRecalculatingRoute.collectAsState()
+    val selectedRouteIndex by viewModel.selectedRouteIndex.collectAsState()
+    val previewLines by viewModel.previewLines.collectAsState()
+    val rerouteOffer by viewModel.rerouteOffer.collectAsState()
+    val travelMode by viewModel.travelMode.collectAsState()
     val isDarkOverride by viewModel.isDarkOverride.collectAsState()
+    // ÖPNV: eigener Zustand (TransitController); auf Fußwegen der Begleitung führt die Karte wie im Fuß-Modus
+    val transitState by viewModel.transit.state.collectAsState()
+    val transitWalk = transitState.walk
+    // Karte: den Fußabschnitt, über den gerade die Fußroute führt, nicht doppelt zeichnen; passierte Zwischenhalte weg (mapItinerary)
+    val transitGuidance = transitState.guidance
+    // auf der Luftlinie (keine Fußroute, nur die Richtung) bleibt der Fußweg der Auskunft stehen
+    val walkRouted = transitWalk != null && !transitWalk.beeline
+    // nach dem Ausstieg schließt ein kurzer Verbinder den Halt an den Beginn der Fußroute an
+    val walkStart = transitWalk?.route?.geometry?.firstOrNull()
+    val transitOnMap = remember(transitState.shown, transitGuidance?.legIndex, transitGuidance?.nextStopIndex, transitGuidance?.phase, walkRouted, walkStart) {
+        transitState.shown?.let { mapItinerary(it, transitGuidance, walkRouted, walkStart) }
+    }
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
 
     // Settings
     val settingsRepository = remember { SettingsRepository(context) }
+
+    // Auto-Update beim Start (einmal pro Prozess, im Hintergrund, Fehler nur im Log)
+    val startupUpdateRepo = remember { StartupUpdate.repository(context) }
+    val startupUpdateStatus by startupUpdateRepo.status.collectAsState()
+    var showStartupUpdate by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { StartupUpdate.checkOnce(context, settingsRepository) }
+    LaunchedEffect(startupUpdateStatus, navigationState.isNavigating) {
+        val st = startupUpdateStatus
+        if (!showStartupUpdate && st is UpdateStatus.UpdateAvailable &&
+            UpdatePolicy.shouldShow(
+                st.info.versionCode,
+                startupUpdateRepo.parseVersionCode(startupUpdateRepo.getCurrentVersion()),
+                navigationState.isNavigating,
+                settingsRepository.updateLaterVersionCode, settingsRepository.updateLaterAtMs,
+                System.currentTimeMillis()
+            )
+        ) showStartupUpdate = true
+    }
+    if (showStartupUpdate) {
+        UpdateDialog(
+            repository = startupUpdateRepo,
+            closeLabel = "Später",
+            onDismiss = {
+                showStartupUpdate = false
+                (startupUpdateStatus as? UpdateStatus.UpdateAvailable)?.let {
+                    settingsRepository.updateLaterVersionCode = it.info.versionCode
+                    settingsRepository.updateLaterAtMs = System.currentTimeMillis()
+                }
+            }
+        )
+    }
+
     var preferredFuelType by remember { mutableStateOf(settingsRepository.preferredFuelType) }
     var vehicleRangeKm by remember { mutableStateOf(settingsRepository.vehicleRangeKm) }
     var poiSettingsVersion by remember { mutableIntStateOf(0) }  // Trigger für POI Layer Update
@@ -208,8 +312,8 @@ fun DaLangAppContent(viewModel: MainViewModel) {
     var workAddress by remember { mutableStateOf(destinationsRepository.getFavorite(FavoriteType.WORK)) }
     var recentDestinations by remember { mutableStateOf(destinationsRepository.getRecentDestinations()) }
     var isSearchFieldFocused by remember { mutableStateOf(false) }
-    var showFavoriteDialog by remember { mutableStateOf(false) }
-    var editingFavoriteType by remember { mutableStateOf<FavoriteType?>(null) }
+    var showFavoriteDialog by rememberSaveable { mutableStateOf(false) }
+    var editingFavoriteType by rememberSaveable { mutableStateOf<FavoriteType?>(null) }
 
     // Derived state: Dropdown zeigen wenn Suchfeld fokussiert UND leer UND nicht navigierend
     val showRecentDestinations by remember {
@@ -218,10 +322,27 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         }
     }
 
+    // Routenberechnung nach Zielauswahl (vor der Vorschau). Name kommt erst mit der Route in den State → hier merken.
+    // Ziel gewählt, noch keine Route — auch nach einem Fehlschlag, solange der Retry läuft (Umschalter und ✕ bleiben erreichbar)
+    val routeLoading by viewModel.routeLoading.collectAsState()
+    val isLoadingRoute = routeLoading != null && !navigationState.isNavigating && navigationState.route == null
+    var loadingDestinationName by remember { mutableStateOf<String?>(null) }
+    // clearRoute bricht die laufende Berechnung bzw. den GPS-Retry im ViewModel ab
+    fun cancelRouteLoading() = viewModel.clearRoute()
+
+    // Gemessene Größe der Panels und der ganzen Fläche: daraus, was die Karte verdeckt ist (Kamera-Rand) und wo der
+    // Debug-Knopf Platz hat. Die Größe ändert sich nicht während der Ein-/Ausblend-Animation, nur mit dem Inhalt.
+    // Je Panel-Art und Lage getrennt: Vorschau und Fahr-Panel teilen sich einen Platz, sind aber verschieden groß — das
+    // Maß des einen darf nie für das andere gelten, auch nicht für den einen Bildaufbau des Wechsels.
+    val panelSizes = remember { mutableStateMapOf<Pair<MapPanel, Boolean>, Pair<Int, Int>>() }
+    var rootSize by remember { mutableStateOf(IntSize.Zero) }
+    var waypointSize by remember { mutableStateOf(IntSize.Zero) }
+
     // Callback wenn ein gespeichertes Ziel ausgewählt wird
     fun onSavedDestinationSelected(destination: SavedDestination) {
         isSearchFieldFocused = false
         keyboardController?.hide()
+        loadingDestinationName = destination.name
         // Als SearchResult behandeln und Route berechnen
         viewModel.selectDestination(
             SearchResult(
@@ -278,21 +399,22 @@ fun DaLangAppContent(viewModel: MainViewModel) {
     }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    // Screen aktiv halten während Navigation
-    val view = LocalView.current
-    DisposableEffect(navigationState.isNavigating) {
-        if (navigationState.isNavigating) {
-            view.keepScreenOn = true
-        }
-        onDispose {
-            view.keepScreenOn = false
-        }
+    // Bildschirm anlassen während Navigation und ÖPNV-Begleitung — dort in jeder Phase bis zur Ankunft
+    // (TransitUiState.keepScreenOn). Als Flag des Fensters, nicht an einer einzelnen View: es gilt, solange die App
+    // sichtbar ist, gleich was gerade darüber liegt (Menü, Dialog). Hinter dem Sperrbildschirm wirkt es nicht: wer den
+    // Bildschirm einschaltet, ohne zu entsperren, bekommt die Abschaltzeit des Systems. Jeder Wechsel steht im App-Log.
+    val keepScreenOn = navigationState.isNavigating || transitState.keepScreenOn
+    DisposableEffect(keepScreenOn) {
+        val window = (context as? android.app.Activity)?.window
+        if (keepScreenOn) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        CrashLogger.log("MainActivity: Bildschirm anlassen: ${if (keepScreenOn) "ja" else "nein"}")
+        onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
     // POI-Marker und McDonald's-Übersicht ausblenden wenn Navigation startet
     // Außerdem: Ziel als letztes Ziel speichern
-    LaunchedEffect(navigationState.isNavigating, navigationState.destination, navigationState.destinationName) {
-        if (navigationState.isNavigating && navigationState.destination != null) {
+    LaunchedEffect(navigationState.isNavigating, transitState.companion, navigationState.destination, navigationState.destinationName) {
+        if ((navigationState.isNavigating || transitState.companion) && navigationState.destination != null) {
             selectedPoiType = null
             poiResults = emptyList()
             isSearchFieldFocused = false
@@ -343,6 +465,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             ) {
                 DrawerContent(
                     onCloseDrawer = { scope.launch { drawerState.close() } },
+                    onBikeProfileChanged = viewModel::onBikeProfileChanged,
                     onSettingsChanged = {
                         // Settings aktualisieren
                         preferredFuelType = settingsRepository.preferredFuelType
@@ -356,20 +479,54 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         }
     ) {
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) }
+        snackbarHost = { SnackbarHost(snackbarHostState, Modifier.navigationBarsPadding()) },
+        // Edge-to-edge: Karte und Panels bis an den Bildschirmrand; Abstand zu Status-/Navigationsleiste
+        // halten die Elemente selbst (statusBarsPadding bzw. navigationBars-Padding in den Panels).
+        contentWindowInsets = WindowInsets(0, 0, 0, 0)
     ) { paddingValues ->
-    Box(modifier = Modifier.fillMaxSize().padding(paddingValues)) {
+    Box(modifier = Modifier.fillMaxSize().padding(paddingValues).onSizeChanged { rootSize = it }) {
+        // Was das gerade sichtbare Panel von der Karte verdeckt: unten seine Höhe, im Querformat als Spalte links seine
+        // Breite (das Fahr-Panel bleibt auch dort unten). null = (noch) nichts gemessen, die Karte schätzt.
+        val density = LocalDensity.current
+        val sideColumn = routePanelAlignment(isNavigating = false) == Alignment.BottomStart
+        val navPanel = if (navigationState.isNavigating) MapPanel.DRIVE else MapPanel.ROUTE_PREVIEW
+        val shownPanel = when {
+            transitState.open -> MapPanel.TRANSIT
+            navigationState.route != null -> navPanel
+            isLoadingRoute -> MapPanel.LOADING
+            else -> null
+        }
+        val obstruction = MapObstruction.ofShown(WindowInsets.statusBars.getTop(density), shownPanel, sideColumn, panelSizes)
+        fun measured(panel: MapPanel): (IntSize) -> Unit = { panelSizes[panel to sideColumn] = it.width to it.height }
+        // Debug-Knopf nach oben, sobald das Panel bis an ihn heranreicht (vor der ersten Messung: ÖPNV-Vorschau im Hochformat)
+        val fabOnTop = obstruction?.takeIf { rootSize.height > 0 }?.let { NavCameraState.fabOnTop(rootSize.height, it, density.density) }
+            ?: (transitState.open && transitState.active == null && !sideColumn)
+        // Oben rechts steht während der Fahrt auch die Zwischenziel-Anzeige: der Knopf rückt dann unter sie
+        val waypointShown = navigationState.isNavigating && navigationState.waypoint != null
+        val fabDropPx = if (fabOnTop) NavCameraState.fabDropPx(waypointShown, waypointSize.height, density.density) else 0
+
         // Karte im Hintergrund
         // displayLocation enthält geglättete + map-gematchte Position
         MapViewComposable(
             currentLocation = displayLocation ?: currentLocation,
-            heading = heading,
+            // Kompass nur zu Fuß an die Karte geben (geglättet mit Hysterese: HeadingFilter) — auch auf Fußwegen der ÖPNV-Begleitung
+            heading = if (travelMode == TravelMode.WALK || transitWalk != null) heading else 0f,
+            travelMode = if (transitWalk != null) TravelMode.WALK else travelMode,
             speed = speed,
             bearing = bearing,
-            distanceToNextManeuver = navigationState.distanceToNextStep,
-            destination = navigationState.destination,
-            route = navigationState.route,
-            isNavigating = navigationState.isNavigating,
+            distanceToNextManeuver = transitWalk?.distanceToNextM ?: navigationState.distanceToNextStep,
+            // nach dem Ende der Begleitung (nur die Ankunftsanzeige steht noch) kein Ziel-Marker mehr
+            destination = navigationState.destination.takeIf { !transitState.finished },
+            route = transitWalk?.route ?: navigationState.route,
+            isNavigating = navigationState.isNavigating || transitWalk != null,
+            transitItinerary = transitOnMap,
+            // Kamera-Ausschnitt: unten Platz fürs Panel lassen (Querformat-Vorschau: Spalte links, unten frei)
+            transitPanelFraction = if (sideColumn) 0.1f else if (transitState.active != null) 0.35f else 0.65f,
+            obstruction = obstruction,
+            fabOnTop = fabOnTop,
+            fabDropPx = fabDropPx,
+            // am Ziel bleibt die Kamera, wo man steht — kein Schwenk zurück auf die ganze Verbindung
+            transitFit = transitGuidance?.phase != TransitPhase.ARRIVED,
             pois = emptyList(),  // POIs werden nicht mehr auf der Karte angezeigt
             selectedPoiType = null,
             preferredFuelType = preferredFuelType,
@@ -380,7 +537,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                 // Wenn Dropdown offen: nur schließen, nicht navigieren
                 if (showRecentDestinations) {
                     isSearchFieldFocused = false
-                } else if (!navigationState.isNavigating && navigationState.route == null) {
+                } else if (!navigationState.isNavigating && navigationState.route == null && !transitState.open) {
                     // Nur reagieren wenn keine Navigation aktiv und keine Route geplant
                     viewModel.onMapClicked(location)
                 }
@@ -389,43 +546,13 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             onAlternativeRouteClick = { index ->
                 viewModel.selectAlternativeRoute(index)
             },
+            previewLines = previewLines,
+            rerouteOffer = rerouteOffer,
             isDarkThemeOverride = isDarkOverride,
             modifier = Modifier.fillMaxSize()
         )
 
-        // Recalculating Banner - Slide von oben
-        AnimatedVisibility(
-            visible = isRecalculatingRoute,
-            enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 8.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(MaterialTheme.colorScheme.onSurface)
-                    .padding(horizontal = 16.dp, vertical = 10.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        strokeWidth = 2.dp
-                    )
-                    Text(
-                        text = "Route wird neu berechnet...",
-                        color = MaterialTheme.colorScheme.surface,
-                        fontSize = 14.sp
-                    )
-                }
-            }
-        }
+        // Neuberechnung in Fahrt: Hinweis nur im Navigationspanel ("Route wird neu berechnet"), kein zweites Banner
 
         // Waypoint Indicator - oben rechts (nur während Navigation mit aktivem Zwischenziel)
         AnimatedVisibility(
@@ -435,7 +562,8 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
-                .padding(top = 8.dp, end = 8.dp)
+                .padding(top = 12.dp, end = 8.dp)
+                .onSizeChanged { waypointSize = it }
         ) {
             WaypointIndicator(
                 waypointType = navigationState.waypointType,
@@ -447,7 +575,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         }
 
         // Suchleiste oben mit Menu-Button (versteckt bei Navigation und Routenvorschau)
-        if (!navigationState.isNavigating && navigationState.route == null) {
+        if (!navigationState.isNavigating && navigationState.route == null && !isLoadingRoute && !transitState.open) {
             Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
@@ -461,7 +589,10 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                     },
                     results = searchResults,
                     isSearching = isSearching,
-                    onResultClick = viewModel::selectDestination,
+                    onResultClick = { result ->
+                        loadingDestinationName = result.title
+                        viewModel.onSearchResultClick(result)
+                    },
                     onClear = {
                         viewModel.clearSearch()
                         // showRecentDestinations wird automatisch durch derivedState aktualisiert
@@ -543,16 +674,161 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             onMcDonaldsClick = { searchMcDonalds() },
             onGasStationClick = { searchPoi(PoiType.GAS_STATION) },
             isMcDonaldsLoading = isSearchingPoi && selectedPoiType == PoiType.MCDONALDS,
+            selectedRouteIndex = selectedRouteIndex,
+            onSelectRoute = viewModel::selectAlternativeRoute,
+            rerouteOffer = rerouteOffer,
+            onKeepRoute = viewModel::keepCurrentRoute,
+            travelMode = travelMode,
+            onSelectMode = { mode ->
+                // Ladeanzeige danach mit dem Namen dieser Vorschau (Ziel kann auch per Karte/adb gewählt sein)
+                navigationState.destinationName?.let { loadingDestinationName = it }
+                viewModel.setTravelMode(mode)
+            },
             modifier = Modifier
-                .align(Alignment.BottomCenter)
+                .align(routePanelAlignment(navigationState.isNavigating))
+                .onSizeChanged(measured(navPanel))
         )
+
+        RouteLoadingPanel(
+            visible = isLoadingRoute,
+            destinationName = loadingDestinationName,
+            onCancel = { cancelRouteLoading() },
+            travelMode = travelMode,
+            onSelectMode = viewModel::setTravelMode,
+            status = (routeLoading ?: RouteLoading.CALCULATING).text,
+            modifier = Modifier.align(routePanelAlignment(isNavigating = false)).onSizeChanged(measured(MapPanel.LOADING))
+        )
+
+        // ÖPNV: im Modus ÖPNV mit Ziel gibt es weder Route noch Ladeanzeige — Vorschau (Verbindungsliste) bzw. Begleit-Panel
+        TransitPanel(
+            state = transitState,
+            controller = viewModel.transit,
+            travelMode = travelMode,
+            onSelectMode = { mode ->
+                // wie in der Routenvorschau: die Ladeanzeige des neuen Modus nennt dieses Ziel
+                navigationState.destinationName?.let { loadingDestinationName = it }
+                viewModel.setTravelMode(mode)
+            },
+            onClose = viewModel::clearRoute,
+            // Querformat: Vorschau und Begleit-Panel als Spalte links wie die Routenvorschau (die Karte bleibt sichtbar)
+            modifier = Modifier.align(routePanelAlignment(isNavigating = false)).onSizeChanged(measured(MapPanel.TRANSIT))
+        )
+
+        // Zurück ([backAction]): Zeitleiste → Liste, Berechnung/Vorschau abbrechen, Suche schließen. Während Navigation und
+        // ÖPNV-Begleitung in den Hintergrund — auf Android 10/11 beendete „Zurück“ sonst die Activity und damit die Führung.
+        val searchOpen = isSearchFieldFocused || searchQuery.isNotEmpty() || searchResults.isNotEmpty()
+        // auch die stehengebliebene Ankunftsanzeige (Begleitung beendet): „Zurück“ schließt sie wie die Vorschau
+        val transitPreview = transitState.open && !transitState.companion
+        val back = backAction(
+            guiding = navigationState.isNavigating || transitState.companion, loadingRoute = isLoadingRoute,
+            transitDetail = transitPreview && transitState.detail, preview = navigationState.route != null || transitPreview,
+            searchOpen = searchOpen, drawerOpen = drawerState.isOpen
+        )
+        BackHandler(enabled = back != BackAction.SYSTEM) {
+            when (back) {
+                BackAction.CLOSE_DRAWER -> scope.launch { drawerState.close() }
+                BackAction.TO_BACKGROUND -> (context as? android.app.Activity)?.moveTaskToBack(true)
+                BackAction.CANCEL_LOADING -> cancelRouteLoading()
+                BackAction.CLOSE_TRANSIT_DETAIL -> viewModel.transit.closeDetail()
+                BackAction.CLEAR_ROUTE -> viewModel.clearRoute()
+                BackAction.CLOSE_SEARCH -> {
+                    viewModel.clearSearch()
+                    focusManager.clearFocus()
+                    isSearchFieldFocused = false
+                }
+                BackAction.SYSTEM -> Unit
+            }
+        }
+
+        // Debug-Button: Sprach-Bugreport während der Fahrt (siehe DebugReporter)
+        fun startDebugReport() {
+            val st = navigationState
+            val snapshot = buildString {
+                appendLine("=== DaLang Debug-Report ${java.util.Date()} ===")
+                appendLine("Version: ${context.packageManager.getPackageInfo(context.packageName, 0).versionName}")
+                appendLine("Position (roh): ${viewModel.rawLocation.value}")
+                appendLine("Position (geglättet): $currentLocation")
+                appendLine("Position (angezeigt): $displayLocation")
+                appendLine("Speed: ${(speed * 3.6).toInt()} km/h, Bearing: $bearing, Heading: $heading (Kompass roh ${viewModel.compassRaw}, Abgleich ${viewModel.compassOffsetDeg.toInt()}°)")
+                appendLine("Navigiert: ${st.isNavigating}, Ziel: ${st.destinationName} ${st.destination}")
+                // Zeilen zur Route nur mit Route: im ÖPNV-Modus gibt es keine (dort führen die ÖPNV-Zeilen)
+                if (st.route != null) {
+                    appendLine("Step ${st.currentStepIndex}/${st.route.steps.size}: ${st.currentStep?.instruction} ${st.currentStep?.maneuver}")
+                    appendLine("Nächstes relevantes: ${st.nextRelevantStep?.instruction} ${st.nextRelevantStep?.maneuver} in ${st.distanceToNextRelevantStep().toInt()} m")
+                    appendLine("Lanes: ${st.nextRelevantStep?.laneInfo}")
+                    appendLine("Straßentyp aktueller Step: motorway=${st.currentStep?.isMotorway}")
+                }
+                appendLine(viewModel.modeDebug())
+                appendLine(viewModel.progressDebug())
+                appendLine(viewModel.transit.debugText())
+                if (st.route != null) {
+                    appendLine("Rest: ${st.totalDistanceRemaining.toInt()} m / ${(st.totalTimeRemaining / 60).toInt()} min, Recalc: $isRecalculatingRoute")
+                    appendLine("Waypoint: ${st.waypointName} ${st.waypoint}")
+                }
+            }
+            if (!DebugReporter.start(context, snapshot)) {
+                Toast.makeText(context, "Debug-Aufnahme fehlgeschlagen", Toast.LENGTH_SHORT).show()
+            }
+        }
+        // Benachrichtigungs-Berechtigung ([askNotificationPermission]): nach dem Start der Führung, die läuft schon weiter
+        var askNotifications by rememberSaveable { mutableStateOf(false) }
+        val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            CrashLogger.log("Benachrichtigungs-Berechtigung: ${if (granted) "erteilt" else "abgelehnt"}")
+        }
+        val guiding = navigationState.isNavigating || transitState.companion
+        LaunchedEffect(guiding) {
+            if (guiding && askNotificationPermission(
+                    android.os.Build.VERSION.SDK_INT, NotificationManagerCompat.from(context).areNotificationsEnabled(),
+                    settingsRepository.notificationPermissionAsked
+                )) askNotifications = true
+        }
+        if (askNotifications) {
+            val answered = { askNotifications = false; settingsRepository.notificationPermissionAsked = true }
+            AppDialog(
+                title = "Benachrichtigung anzeigen?",
+                onDismiss = answered,
+                confirmLabel = "Erlauben",
+                onConfirm = { answered(); notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                dismissLabel = "Nicht jetzt"
+            ) { Text("Zeigt die nächste Aktion auf dem Sperrbildschirm. Die Führung läuft auch ohne.") }
+        }
+
+        val micPermission = rememberLauncherForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted -> if (granted) startDebugReport() }
+        LargeFloatingActionButton(
+            onClick = {
+                when {
+                    DebugReporter.isRecording -> DebugReporter.stop()
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED -> startDebugReport()
+                    else -> micPermission.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            },
+            containerColor = if (DebugReporter.isRecording) Color.Red else MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                // Reicht das Panel bis an die Bildschirmmitte (Verbindungsliste, aufgeklappte Zeitleiste, Vorschläge der
+                // Neuplanung; Fahr-Panel im Querformat): Knopf nach oben — die Suchleiste ist dann weg
+                .align(if (fabOnTop) Alignment.TopEnd else Alignment.CenterEnd)
+                .then(if (fabOnTop) Modifier.statusBarsPadding().padding(top = 12.dp + with(density) { fabDropPx.toDp() }) else Modifier)
+                .padding(end = 12.dp)
+        ) {
+            Icon(
+                if (DebugReporter.isRecording) Icons.Filled.Stop else Icons.Filled.BugReport,
+                contentDescription = "Debug-Report",
+                modifier = Modifier.size(48.dp)
+            )
+        }
 
         // Map-Klick Dialog
         val clickedAddress by viewModel.clickedLocationAddress.collectAsState()
         if (clickedLocation != null) {
             MapClickDialog(
                 address = clickedAddress,
-                onNavigate = { viewModel.navigateToClickedLocation() },
+                onNavigate = {
+                    loadingDestinationName = clickedAddress?.split(",")?.firstOrNull()?.trim()
+                    viewModel.navigateToClickedLocation()
+                },
                 onDismiss = { viewModel.dismissMapClick() }
             )
         }
@@ -659,7 +935,8 @@ fun MapClickDialog(
 @Composable
 fun DrawerContent(
     onCloseDrawer: () -> Unit,
-    onSettingsChanged: () -> Unit = {}
+    onSettingsChanged: () -> Unit = {},
+    onBikeProfileChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val settingsRepository = remember { SettingsRepository(context) }
@@ -671,12 +948,13 @@ fun DrawerContent(
         }
     }
 
-    var showHereSettings by remember { mutableStateOf(false) }
-    var showOfflineMaps by remember { mutableStateOf(false) }
-    var showDebugLog by remember { mutableStateOf(false) }
-    var showAbout by remember { mutableStateOf(false) }
-    var showUpdate by remember { mutableStateOf(false) }
-    var showPoiExpanded by remember { mutableStateOf(false) }
+    var showHereSettings by rememberSaveable { mutableStateOf(false) }
+    var showOfflineMaps by rememberSaveable { mutableStateOf(false) }
+    var showDebugLog by rememberSaveable { mutableStateOf(false) }
+    var showDebugUpload by rememberSaveable { mutableStateOf(false) }
+    var showAbout by rememberSaveable { mutableStateOf(false) }
+    var showUpdate by rememberSaveable { mutableStateOf(false) }
+    var showPoiExpanded by rememberSaveable { mutableStateOf(false) }
 
     // POI Toggle States
     var showRestaurants by remember { mutableStateOf(settingsRepository.showPoiRestaurants) }
@@ -782,33 +1060,127 @@ fun DrawerContent(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                ThemeMode.entries.forEach { mode ->
-                    val isSelected = currentThemeMode == mode
+            // 2x2 statt einer Reihe: 4 Chips passen nicht in 300 dp, "System" brach
+            // buchstabenweise um
+            ThemeMode.entries.chunked(2).forEach { rowModes ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    rowModes.forEach { mode ->
+                        FilterChip(
+                            selected = currentThemeMode == mode,
+                            onClick = {
+                                currentThemeMode = mode
+                                settingsRepository.themeMode = mode
+                                onSettingsChanged()
+                            },
+                            label = {
+                                Text(
+                                    text = when (mode) {
+                                        ThemeMode.AUTO -> "Auto"
+                                        ThemeMode.LIGHT -> "Hell"
+                                        ThemeMode.DARK -> "Dunkel"
+                                        ThemeMode.SYSTEM -> "System"
+                                    },
+                                    maxLines = 1,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        HorizontalDivider()
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Rad-Profil (wirkt ab der nächsten Routenberechnung im Modus Rad; eine offene Rad-Vorschau wird neu berechnet)
+        var bikeProfile by remember { mutableStateOf(settingsRepository.bikeProfile) }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = "Rad-Route",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = if (bikeProfile == BikeProfile.BALANCED) "Radwege und ruhige Straßen bevorzugt" else "Kürzeste Fahrzeit, auch über Hauptstraßen",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            // Untereinander: „Ausgewogen“ passt im schmalen Drawer nicht in einen halben Chip
+            Column(modifier = Modifier.fillMaxWidth()) {
+                BikeProfile.entries.forEach { profile ->
                     FilterChip(
-                        selected = isSelected,
+                        selected = bikeProfile == profile,
                         onClick = {
-                            currentThemeMode = mode
-                            settingsRepository.themeMode = mode
-                            onSettingsChanged()
+                            bikeProfile = profile
+                            settingsRepository.bikeProfile = profile
+                            CrashLogger.log("DrawerContent: Rad-Profil $profile")
+                            onBikeProfileChanged()  // offene Rad-Vorschau neu berechnen
                         },
                         label = {
                             Text(
-                                text = when (mode) {
-                                    ThemeMode.AUTO -> "Auto"
-                                    ThemeMode.LIGHT -> "Hell"
-                                    ThemeMode.DARK -> "Dunkel"
-                                    ThemeMode.SYSTEM -> "System"
-                                },
-                                style = MaterialTheme.typography.labelSmall
+                                text = profile.label,
+                                maxLines = 1,
+                                modifier = Modifier.fillMaxWidth(),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
                             )
-                        }
+                        },
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
             }
+        }
+
+        // Routing-Server (Valhalla) für Rad und Fuß: wirkt ab der nächsten Routenberechnung, ohne Neustart.
+        // Gültige Eingabe wird sofort übernommen; solange sie ungültig ist, gilt der Standard-Server.
+        var routingServer by remember { mutableStateOf(settingsRepository.valhallaBaseUrl) }
+        val routingServerValid = normalizeValhallaBaseUrl(routingServer) != null
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            OutlinedTextField(
+                value = routingServer,
+                onValueChange = {
+                    routingServer = it
+                    settingsRepository.valhallaBaseUrl = it  // ungültig = Standard
+                },
+                label = { Text("Routing-Server (Rad/Fuß)") },
+                singleLine = true,
+                isError = !routingServerValid,
+                supportingText = {
+                    Text(
+                        if (routingServerValid) "Valhalla-Adresse, z. B. $VALHALLA_BASE_URL"
+                        else "Ungültig (https://server, ohne Pfad) – es gilt der Standard-Server"
+                    )
+                },
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri, autoCorrect = false
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            TextButton(
+                onClick = {
+                    routingServer = VALHALLA_BASE_URL
+                    settingsRepository.valhallaBaseUrl = VALHALLA_BASE_URL
+                },
+                enabled = routingServer != VALHALLA_BASE_URL,
+                modifier = Modifier.align(Alignment.End)
+            ) { Text("Zurücksetzen") }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
@@ -825,7 +1197,7 @@ fun DrawerContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {  // Abstand zum Schalter
                 Text(
                     text = "Piper TTS",
                     style = MaterialTheme.typography.bodyMedium,
@@ -857,6 +1229,39 @@ fun DrawerContent(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        // Benachrichtigungen aus (Berechtigung abgelehnt oder in den System-Einstellungen abgeschaltet): Hinweis mit Sprung
+        // dorthin — von selbst fragt die App nur einmal ([askNotificationPermission])
+        val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+        var notificationsOn by remember { mutableStateOf(NotificationManagerCompat.from(context).areNotificationsEnabled()) }
+        DisposableEffect(lifecycleOwner) {
+            val onResume = androidx.lifecycle.LifecycleEventObserver { _, e ->
+                if (e == androidx.lifecycle.Lifecycle.Event.ON_RESUME) notificationsOn = NotificationManagerCompat.from(context).areNotificationsEnabled()
+            }
+            lifecycleOwner.lifecycle.addObserver(onResume)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(onResume) }
+        }
+        if (!notificationsOn) NavigationDrawerItem(
+            label = { Text("Benachrichtigungen sind aus: Navigation und Begleitung erscheinen nicht auf dem Sperrbildschirm. Tippen zum Einschalten.") },
+            selected = false,
+            onClick = {
+                runCatching {
+                    context.startActivity(android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName))
+                }
+            },
+            modifier = Modifier.padding(vertical = 4.dp)
+        )
+
+        // ÖPNV-Echtzeit: Hauptschalter, Anbieter (MVG, VAG) und DB-Zugangsdaten in einem eigenen Dialog
+        var showTransitRealtime by rememberSaveable { mutableStateOf(false) }
+        NavigationDrawerItem(
+            label = { Text("ÖPNV-Echtzeit") },
+            selected = false,
+            onClick = { showTransitRealtime = true },
+            modifier = Modifier.padding(vertical = 4.dp)
+        )
+        if (showTransitRealtime) RealtimeSettingsDialog(settingsRepository) { showTransitRealtime = false }
+
         // HERE API
         NavigationDrawerItem(
             label = { Text("HERE API") },
@@ -886,6 +1291,14 @@ fun DrawerContent(
                 CrashLogger.log("DrawerContent: Debug Log clicked")
                 showDebugLog = true
             },
+            modifier = Modifier.padding(vertical = 4.dp)
+        )
+
+        // Debug-Upload
+        NavigationDrawerItem(
+            label = { Text("Debug-Upload (${DebugUpload.pending + DebugUpload.pendingTrips} warten)") },
+            selected = false,
+            onClick = { showDebugUpload = true },
             modifier = Modifier.padding(vertical = 4.dp)
         )
 
@@ -940,6 +1353,40 @@ fun DrawerContent(
         )
     }
 
+    if (showDebugUpload) {
+        var url by remember { mutableStateOf(settingsRepository.debugUploadUrl) }
+        var tester by remember { mutableStateOf(settingsRepository.testerName) }
+        var tripUpload by remember { mutableStateOf(settingsRepository.tripUploadEnabled) }
+        AppDialog(
+            title = "Debug-Upload",
+            onDismiss = { showDebugUpload = false },
+            confirmLabel = "Speichern",
+            onConfirm = {
+                settingsRepository.debugUploadUrl = url
+                settingsRepository.testerName = tester
+                settingsRepository.tripUploadEnabled = tripUpload
+                DebugUpload.flush(silent = false)
+                showDebugUpload = false
+            }
+        ) {
+                Column {
+                    OutlinedTextField(tester, { tester = it }, label = { Text("Tester-Name") }, singleLine = true)
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(url, { url = it }, singleLine = true,
+                        label = { Text("Link-Override (leer = Standard)") })
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Switch(tripUpload, { tripUpload = it })
+                        Spacer(Modifier.width(8.dp))
+                        Text("Fahrten automatisch hochladen (nur WLAN)", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text("${DebugUpload.pending} Reports, ${DebugUpload.pendingTrips} Fahrten warten",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+        }
+    }
+
     // Debug Log Dialog
     if (showDebugLog) {
         DebugLogDialog(
@@ -955,6 +1402,7 @@ fun DrawerContent(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surface)
+                    .verticalScroll(rememberScrollState())  // im Querformat ist der Dialog höher als der Bildschirm
                     .padding(20.dp)
             ) {
                 Text(
@@ -982,9 +1430,40 @@ fun DrawerContent(
                 Spacer(modifier = Modifier.height(8.dp))
 
                 Text(
-                    text = "• MapLibre GL - Kartenansicht\n• OpenFreeMap - Kartendaten\n• OpenStreetMap - Kartendaten\n• Photon - Adresssuche\n• OSRM - Routing\n• HERE - Verkehrsdaten (optional)",
+                    text = "• MapLibre GL - Kartenansicht\n• OpenFreeMap - Kartendaten\n• OpenStreetMap - Kartendaten\n• Photon - Adresssuche\n• OSRM - Routing\n• Valhalla und OSRM (FOSSGIS e.V.) - Rad- und Fußrouten\n• Transitous (MOTIS) - ÖPNV-Fahrpläne und Verbindungen\n• MVG, VAG Nürnberg (CC-BY 4.0), Deutsche Bahn - ÖPNV-Echtzeit (optional, abschaltbar)\n• HERE - Verkehrsdaten (optional)\n\nKarten- und Routendaten © OpenStreetMap-Mitwirkende (ODbL).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                // FOSSGIS verlangt für seine Routing-Server einen "fix the map"-Link
+                val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+                Text(
+                    text = "Fehler in der Karte melden: openstreetmap.org/fixthemap",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                    modifier = Modifier
+                        .clickable { runCatching { uriHandler.openUri("https://www.openstreetmap.org/fixthemap") } }
+                        .padding(vertical = 8.dp)
+                )
+
+                // Pflicht laut transitous.org/api: Link auf die Fahrplan-Datenquellen
+                Text(
+                    text = "ÖPNV-Datenquellen: transitous.org/sources",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                    modifier = Modifier
+                        .clickable { runCatching { uriHandler.openUri(TRANSITOUS_SOURCES_URL) } }
+                        .padding(vertical = 8.dp)
+                )
+
+                // Geheimnisse sind vom Backup ausgenommen (res/xml/data_extraction_rules.xml)
+                Text(
+                    text = "Gerätewechsel: Einstellungen und gespeicherte Ziele kommen aus dem Backup zurück. Schlüssel " +
+                        "und Zugangsdaten (HERE, Deutsche Bahn) werden nicht gesichert und müssen auf dem neuen Gerät neu eingegeben werden.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 8.dp)
                 )
 
                 Spacer(modifier = Modifier.height(16.dp))

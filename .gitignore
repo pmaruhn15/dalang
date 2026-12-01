@@ -21,3 +21,6 @@ local.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# Tests liegen außerhalb des Repos (siehe app/build.gradle.kts) – hier nie einchecken
+app/src/test/

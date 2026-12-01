@@ -2,12 +2,16 @@ package de.dalang.nav.tts
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import com.k2fsa.sherpa.onnx.OfflineTts
 import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
+import de.dalang.nav.BuildConfig
+import de.dalang.nav.settings.SettingsRepository
 import de.dalang.nav.util.CrashLogger
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
@@ -31,6 +35,16 @@ class PiperTts(private val context: Context) {
     // Aktueller Speak-Job für Abbruch
     private var currentSpeakJob: Job? = null
 
+    private val speechAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    /** Andere Wiedergabe (Musik, Hörbuch) wird für die Dauer einer Ansage leiser bzw. pausiert. */
+    private val duckOthers = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        .setAudioAttributes(speechAttributes)
+        .build()
+
     var speed: Float = 1.0f
     var enabled: Boolean = true
 
@@ -40,14 +54,6 @@ class PiperTts(private val context: Context) {
     suspend fun initialize(): Boolean = withContext(Dispatchers.IO) {
         try {
             CrashLogger.log("PiperTts: Initializing...")
-
-            // Prüfe ob Native Library geladen wurde
-            if (!OfflineTts.isLibraryLoaded) {
-                val error = OfflineTts.libraryLoadError ?: "Unknown error"
-                CrashLogger.log("PiperTts: Native library not loaded: $error")
-                return@withContext false
-            }
-            CrashLogger.log("PiperTts: Native library OK")
 
             // Model-Verzeichnis für alle Piper-Dateien
             val modelDir = File(context.filesDir, "piper")
@@ -125,28 +131,44 @@ class PiperTts(private val context: Context) {
             System.gc()
             delay(100)
 
-            // TTS erstellen
-            CrashLogger.log("PiperTts: Creating TTS instance...")
-            val vitsConfig = OfflineTtsVitsModelConfig(
-                model = modelFile.absolutePath,
-                tokens = tokensFile.absolutePath,
-                dataDir = dataDir.absolutePath,
-                noiseScale = 0.667f,
-                noiseScaleW = 0.8f,
-                lengthScale = 1.0f
-            )
+            // Native Teil (loadLibrary + OfflineTts) unter Absturzschutz: stirbt der Prozess hier,
+            // bleibt das Flag stehen und PiperCrashGuard deaktiviert Piper beim nächsten Start.
+            val settings = SettingsRepository(context)
+            settings.piperInitInProgressVersion = BuildConfig.VERSION_CODE
+            try {
+                // Prüfe ob Native Library geladen wurde
+                if (!OfflineTts.isLibraryLoaded) {
+                    val error = OfflineTts.libraryLoadError ?: "Unknown error"
+                    CrashLogger.log("PiperTts: Native library not loaded: $error")
+                    return@withContext false
+                }
+                CrashLogger.log("PiperTts: Native library OK")
 
-            val modelConfig = OfflineTtsModelConfig(
-                vits = vitsConfig,
-                numThreads = 2,  // Fairphone 5 hat genug Power
-                debug = false
-            )
+                // TTS erstellen
+                CrashLogger.log("PiperTts: Creating TTS instance...")
+                val vitsConfig = OfflineTtsVitsModelConfig(
+                    model = modelFile.absolutePath,
+                    tokens = tokensFile.absolutePath,
+                    dataDir = dataDir.absolutePath,
+                    noiseScale = 0.667f,
+                    noiseScaleW = 0.8f,
+                    lengthScale = 1.0f
+                )
 
-            val config = OfflineTtsConfig(
-                model = modelConfig
-            )
+                val modelConfig = OfflineTtsModelConfig(
+                    vits = vitsConfig,
+                    numThreads = 2,  // aktuelle Geräte haben genug Power
+                    debug = false
+                )
 
-            tts = OfflineTts(config = config)
+                val config = OfflineTtsConfig(
+                    model = modelConfig
+                )
+
+                tts = OfflineTts(config = config)
+            } finally {
+                settings.piperInitInProgressVersion = -1
+            }
             isInitialized = true
 
             // Erfolg!
@@ -237,6 +259,8 @@ class PiperTts(private val context: Context) {
         CrashLogger.log("PiperTts: Shutting down...")
         scope.cancel()
         stopCurrentPlayback()
+        // Kein explizites release(): delete(ptr) ohne audioMutex wäre ein Use-after-free, falls gerade
+        // noch generate läuft. Freigabe über finalize genügt beim Service-Ende.
         tts = null
         isInitialized = false
     }
@@ -258,12 +282,7 @@ class PiperTts(private val context: Context) {
             )
 
             audioTrack = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
+                .setAudioAttributes(speechAttributes)
                 .setAudioFormat(
                     AudioFormat.Builder()
                         .setSampleRate(sampleRate)
@@ -276,6 +295,8 @@ class PiperTts(private val context: Context) {
                 .build()
 
             audioTrack?.write(pcmData, 0, pcmData.size)
+            // Gesprochen wird auch, wenn der Fokus verweigert wird (z.B. während eines Anrufs) – wie bisher.
+            audioManager.requestAudioFocus(duckOthers)
             audioTrack?.play()
 
             // Warten bis Wiedergabe fertig
@@ -288,6 +309,8 @@ class PiperTts(private val context: Context) {
 
         } catch (e: Exception) {
             CrashLogger.logError("PiperTts", "playAudio failed", e)
+        } finally {
+            audioManager.abandonAudioFocusRequest(duckOthers)
         }
     }
 

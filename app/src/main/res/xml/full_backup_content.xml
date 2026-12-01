@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 10/11 (Auto Backup): dieselbe Regel wie in data_extraction_rules.xml – nur die SharedPreferences, ohne die
+     Geheimnisse; keine Fahrtaufzeichnungen, Stimmmodelle, Logs, Kachel-Caches oder externen Dateien. -->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="dalang_secrets.xml" />
+</full-backup-content>

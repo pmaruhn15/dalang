@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+. Gesichert und auf ein neues Gerät übertragen werden NUR die SharedPreferences (Einstellungen,
+     gespeicherte Ziele) – ohne die Geheimnisse (SettingsRepository.SECRETS_NAME: API-Keys, DB-Zugangsdaten,
+     Server-Adressen mit Token; nach einem Gerätewechsel neu einzugeben).
+     Sobald ein <include> steht, sichert Android nichts anderes mehr. Damit bleiben draußen, ohne dass jeder Pfad einzeln
+     genannt werden muss: filesDir/trips (Fahrtaufzeichnungen mit GPS-Spuren), filesDir/piper (Stimmmodelle, sprengten
+     das 25-MB-Kontingent, dann fiele das ganze Backup aus), crash_log.txt, der Kachel-Cache von MapLibre
+     (filesDir/mbgl-offline.db) und alles unter getExternalFilesDir (debug_reports, GPX-Spuren).
+     Durch einen Unit-Test abgesichert. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="dalang_secrets.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="dalang_secrets.xml" />
+    </device-transfer>
+</data-extraction-rules>

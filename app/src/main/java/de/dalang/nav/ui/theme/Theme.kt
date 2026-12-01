@@ -53,6 +53,13 @@ object MapColors {
     // Sekundärer Text (z.B. Umwegzeit): Hellgrau auf dunkler Karte, Dunkelgrau auf heller Karte
     fun labelSecondaryText(isDark: Boolean): Int =
         if (isDark) android.graphics.Color.LTGRAY else android.graphics.Color.DKGRAY
+
+    // Vorschau-Alternativen: hellgrau mit Kontur, klar von der schwarzen/weißen Hauptroute getrennt
+    fun altLine(isDark: Boolean): Int = android.graphics.Color.parseColor(if (isDark) "#6A6A6A" else "#B0B0B0")
+    fun altCasing(isDark: Boolean): Int = if (isDark) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+
+    // Umleitungs-Angebot während der Fahrt
+    fun offerLine(isDark: Boolean): Int = android.graphics.Color.parseColor(if (isDark) "#66BB6A" else "#2E7D32")
 }
 
 private val LightColorScheme = lightColorScheme(

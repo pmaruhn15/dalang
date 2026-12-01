@@ -2,8 +2,19 @@ package de.dalang.nav.navigation
 
 import de.dalang.nav.config.HereConfig
 import de.dalang.nav.util.CrashLogger
+import de.dalang.nav.util.TripRecorder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -25,7 +36,9 @@ data class RouteStep(
     val duration: Double,
     val maneuver: Maneuver,
     val geometry: List<LatLng>,
-    val laneInfo: LaneInfo? = null
+    val laneInfo: LaneInfo? = null,
+    val isMotorway: Boolean? = null,  // aus OSM via OSRM-"classes"; null = unbekannt
+    val freeFlowDuration: Double? = null  // unskalierte OSRM-Dauer (Straßentyp-Einstufung)
 )
 
 data class Maneuver(
@@ -72,26 +85,6 @@ data class TrafficSegment(
     val level: TrafficLevel
 )
 
-/**
- * Alternative Route an einer Abzweigung.
- * Zeigt den abweichenden Pfad und die Zeitdifferenz zur Hauptroute.
- */
-data class AlternativeRoute(
-    val divergePoint: LatLng,           // Punkt wo Alternative abzweigt
-    val divergePointIndex: Int,         // Index in Hauptrouten-Geometrie
-    val geometry: List<LatLng>,         // Komplette alternative Geometrie
-    val divergingGeometry: List<LatLng>, // Nur der abweichende Teil (für Anzeige)
-    val duration: Double,               // Gesamtdauer der Alternative
-    val durationDifference: Double,     // Differenz zur Hauptroute (+ = länger)
-    val distance: Double,               // Gesamtdistanz der Alternative
-    // Vollständige Routen-Daten — werden benötigt um eine Alternative ohne
-    // erneuten API-Call zur Hauptroute zu promoten (Click-to-Select).
-    val steps: List<RouteStep> = emptyList(),
-    val hasTrafficData: Boolean = false,
-    val typicalDuration: Double? = null,
-    val trafficSegments: List<TrafficSegment> = emptyList()
-)
-
 data class Route(
     val distance: Double,
     val duration: Double,
@@ -100,69 +93,305 @@ data class Route(
     val hasTrafficData: Boolean = false,
     val typicalDuration: Double? = null,  // Typische Dauer ohne Verkehr
     val trafficSegments: List<TrafficSegment> = emptyList(),  // Verkehrs-Segmente für Farbcodierung
-    val alternatives: List<AlternativeRoute> = emptyList()    // Alternative Routen an Abzweigungen
+    val alternatives: List<AlternativeRoute> = emptyList(),   // nur Vorschau, siehe RouteAlternatives
+    val labels: List<String> = emptyList(),  // HERE routeLabels: wichtigste unterscheidende Straßen (z. B. eine Autobahnnummer)
+    val beeline: Boolean = false  // keine Route, nur die Luftlinie zum Ziel ([beelineRoute]): gestrichelt und so benannt
 )
 
-class RouteRepository {
+/**
+ * @param httpClient Basis-Client aller Anfragen (Tests: Interceptor statt Netz)
+ * @param hereAvailable HERE konfiguriert und Kontingent frei — nur im Auto-Profil gefragt
+ * @param valhallaBaseUrl Routing-Server für Rad/Fuß aus den Einstellungen, bei jedem Abruf neu gelesen
+ */
+class RouteRepository(
+    httpClient: OkHttpClient = OkHttpClient(),
+    private val hereAvailable: () -> Boolean = { HereConfig.isConfigured() && HereConfig.canMakeRequest() },
+    private val valhallaBaseUrl: () -> String? = { VALHALLA_BASE_URL }
+) {
 
-    private val client = OkHttpClient.Builder()
+    private val client = httpClient.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)  // Gesamtobergrenze je Request (Funkloch)
         .build()
 
-    suspend fun getRoute(from: LatLng, to: LatLng): Route? = withContext(Dispatchers.IO) {
+    // OSM-Anpassung ist nur Verfeinerung: harte Obergrenze pro Anfrage, sonst blockiert ein
+    // hängender OSRM-Request die Zielauswahl, bis sein Timeout abläuft.
+    // IPv4 zuerst: ist der Dienst per IPv6 nicht erreichbar, hängt OkHttp 4 (probiert Adressen
+    // nacheinander) bis zum Timeout.
+    private val ipv4First = object : okhttp3.Dns {
+        override fun lookup(hostname: String) =
+            okhttp3.Dns.SYSTEM.lookup(hostname).sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
+    }
+    private val osrmClient = client.newBuilder()
+        .callTimeout(4, TimeUnit.SECONDS)
+        .dns(ipv4First)
+        .build()
+    // Rad/Fuß: der Dienst liefert die ganze Route (kein 4-s-Limit wie bei der OSM-Verfeinerung). Knapper als der
+    // Auto-Client (15/15/20 s): die Dienste antworten schnell, und im Funkloch werden zwei nacheinander
+    // versucht — mit langen Timeouts je Dienst stünde die Ladeanzeige entsprechend lange.
+    internal val modeClient = client.newBuilder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(6, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .dns(ipv4First)
+        .build()
+
+    /**
+     * @param courseDeg Fahrtrichtung am Start (GPS-Kurs, ° ab Nord im Uhrzeigersinn) oder null = beliebig. Auto und
+     *   Rad (Valhalla `heading`); zu Fuß ohne Wirkung (Neuberechnung in Gehrichtung: [getWalkRoutes]).
+     * @param profile Rad/Fuß gehen an den Dienst des Profils ([modeRouters]) — nie an HERE. Alternativen des Dienstes
+     *   stehen wie beim Auto in [Route.alternatives] (Vorschau).
+     */
+    suspend fun getRoute(from: LatLng, to: LatLng, courseDeg: Float? = null, profile: RoutingProfile = RoutingProfile.CAR): Route? = withContext(Dispatchers.IO) {
+        if (profile != RoutingProfile.CAR) {
+            return@withContext modeRoutes(profile, from, to, courseDeg.takeIf { profile.mode == TravelMode.BIKE })?.let { routes ->
+                val main = routes.first()
+                main.copy(alternatives = RouteAlternatives.filterPreview(main, routes.drop(1), SLOW_MIN_DIVERGING_M, 0.0))
+            }
+        }
         // HERE API nutzen wenn konfiguriert UND Limit nicht erreicht
-        val isConfigured = HereConfig.isConfigured()
-        val canMakeRequest = HereConfig.canMakeRequest()
-
-        if (isConfigured && canMakeRequest) {
-            val hereResult = getRouteFromHereWithAlternatives(from, to)
+        if (hereAvailable()) {
+            val hereResult = getRouteFromHereWithAlternatives(from, to, courseDeg)
             if (hereResult != null && hereResult.first.geometry.isNotEmpty()) {
-                val mainRoute = hereResult.first
-                val alternatives = hereResult.second
+                val hereMain = hereResult.first
 
-                // HERE Route erfolgreich - jetzt OSRM Lane-Daten dazu holen
-                val enrichedRoute = enrichRouteWithOsrmLanes(mainRoute, from, to)
+                // HERE wählt die Strecke (Verkehr), OSM liefert Linie/Manöver/Spuren passend zur Karte.
+                // Scheitert das, wie bisher: HERE-Route + OSRM-Spuren per Nähe.
+                val (osmMain, plainOsrmBody) = matchHereToOsm(hereMain)
+                val mainRoute = osmMain ?: enrichRouteWithOsrmLanes(hereMain, from, to, plainOsrmBody)
+                TripRecorder.event("routeSource", if (osmMain != null) "osm" else "here", mapOf("course" to courseDeg))
 
-                // Alternativen analysieren und an Abzweigpunkten einfügen
-                val processedAlternatives = processAlternatives(enrichedRoute, alternatives)
-                enrichedRoute.copy(alternatives = processedAlternatives)
+                // Alternativen behalten HERE-Geometrie (nur graue Anzeige; OSM-Anpassung kostete je
+                // 1-3 weitere OSRM-Anfragen à >= 1 s wegen Rate-Limit)
+                mainRoute.copy(alternatives = processAlternatives(mainRoute, hereResult.second), labels = hereMain.labels)
             } else {
                 CrashLogger.log("RouteRepository: HERE failed, fallback to OSRM")
-                getRouteFromOsrm(from, to)
+                TripRecorder.event("routeSource", "osrm", mapOf("course" to courseDeg, "reason" to "hereFailed"))
+                getRouteFromOsrm(from, to, courseDeg)
             }
         } else {
             // Debug: Warum wird HERE nicht verwendet?
             val hasKey = HereConfig.getApiKey().isNotBlank()
             val isEnabled = HereConfig.isEnabled()
-            CrashLogger.log("RouteRepository: Using OSRM (HERE: key=$hasKey, enabled=$isEnabled, canRequest=$canMakeRequest)")
-            getRouteFromOsrm(from, to)
+            CrashLogger.log("RouteRepository: Using OSRM (HERE: key=$hasKey, enabled=$isEnabled, canRequest=${HereConfig.canMakeRequest()})")
+            getRouteFromOsrm(from, to, courseDeg)
         }
+    }
+
+    /**
+     * Rohe HERE-Routen (Haupt + Alternativen, gleicher Verkehrsstand) für den proaktiven Check —
+     * ohne OSM-Anpassung. null = HERE nicht verfügbar (OSRM hat keinen Verkehr: kein Vergleich möglich).
+     */
+    suspend fun getRouteCandidates(from: LatLng, to: LatLng, courseDeg: Float? = null): List<Route>? = withContext(Dispatchers.IO) {
+        if (!hereAvailable()) return@withContext null
+        getRouteFromHereWithAlternatives(from, to, courseDeg)?.let { listOf(it.first) + it.second }
+    }
+
+    /** Rad/Fuß: Hauptroute + Alternativen des Dienstes ([modeRouters]), fertig für die Führung (kein Abgleich nötig). null = keine Antwort/Route. */
+    suspend fun getModeRoutes(from: LatLng, to: LatLng, profile: RoutingProfile, courseDeg: Float? = null): List<Route>? =
+        withContext(Dispatchers.IO) { modeRoutes(profile, from, to, courseDeg.takeIf { profile.mode == TravelMode.BIKE }) }
+
+    /**
+     * Fußrouten für die Neuberechnung unterwegs, beste zuerst; die Wahl trifft [WalkReroute]. [courseDeg] = stabile
+     * Gehrichtung ([MovementCourse]) oder null. Erst ohne Kurs (was der Dienst für das Beste hält, samt Alternativen).
+     * Beginnt davon nichts in Gehrichtung, die Dienste der Reihe nach mit Kurs fragen, bis einer eine Route in
+     * Gehrichtung hat, und sie anhängen: Valhalla beginnt mit `heading` in dieser Richtung — außer es hält den Weg
+     * dorthin für gesperrt ([ValhallaModeRouter]); ein zweiter Dienst kann das anders bewerten. Ein Dienst, dessen
+     * Anfrage den Kurs nicht kennt (OSRM), wird dabei nicht ein zweites Mal dasselbe gefragt.
+     */
+    suspend fun getWalkRoutes(from: LatLng, to: LatLng, courseDeg: Float?): List<Route>? = withContext(Dispatchers.IO) {
+        val asked = mutableSetOf<String>()
+        val best = modeRoutes(RoutingProfile.WALK, from, to, null, asked) ?: return@withContext null
+        if (courseDeg == null || best.any { it.startsAlong(courseDeg) }) return@withContext best
+        best + modeRoutes(RoutingProfile.WALK, from, to, courseDeg, asked) { routes -> routes.any { it.startsAlong(courseDeg) } }.orEmpty()
+    }
+
+    /**
+     * Dienste je Rad-/Fuß-Profil, der Reihe nach versucht (ehrenamtliche FOSSGIS-Server ohne Verfügbarkeitszusage).
+     * - Rad und Fuß: Valhalla. Rad "Ausgewogen" = Hybrid-Rad, use_roads 0,2 (bevorzugt Radinfrastruktur, meidet
+     *   Hauptstraßen ohne Radweg); "Schnellste" = Rennrad-Kosten, use_roads 0,8, 22 km/h (direkter, öfter auf der
+     *   Straße); Fuß = pedestrian.
+     * - Server: der in den Einstellungen eingetragene ([valhallaBaseUrl], zur Laufzeit gelesen — kein Neustart); ist
+     *   das nicht der FOSSGIS-Standard, folgt dieser als erster Rückfall.
+     * - Letzter Rückfall FOSSGIS-OSRM: routed-foot (plausibel) bzw. routed-bike (fahrbare Wege, aber Umwege und
+     *   unbrauchbare Zeiten — Dauer deshalb aus der Distanz bei 16 km/h).
+     */
+    internal fun modeRouters(profile: RoutingProfile): List<ModeRouter> {
+        val servers = listOf(normalizeValhallaBaseUrl(valhallaBaseUrl()) ?: VALHALLA_BASE_URL, VALHALLA_BASE_URL).distinct()
+        fun valhalla(source: String, costing: String, options: Map<String, Any>) =
+            servers.map { ValhallaModeRouter(source, costing, options, ::parseOsrmRoutes, it) }
+        return when (profile) {
+            RoutingProfile.WALK -> valhalla("valhalla-pedestrian", "pedestrian", emptyMap()) +
+                OsrmModeRouter("fossgis-foot", "$FOSSGIS_BASE_URL/routed-foot", ::parseOsrmRoutes)
+            RoutingProfile.BIKE_BALANCED, RoutingProfile.BIKE_FASTEST -> valhalla(
+                if (profile == RoutingProfile.BIKE_FASTEST) "valhalla-bike-fastest" else "valhalla-bike-balanced", "bicycle",
+                if (profile == RoutingProfile.BIKE_FASTEST) mapOf("bicycle_type" to "Road", "use_roads" to 0.8, "use_hills" to 0.6, "cycling_speed" to 22)
+                else mapOf("bicycle_type" to "Hybrid", "use_roads" to 0.2, "use_hills" to 0.3, "avoid_bad_surfaces" to 0.4)
+            ) + OsrmModeRouter("fossgis-bike", "$FOSSGIS_BASE_URL/routed-bike", ::parseOsrmRoutes, speedMs = 16 / 3.6)
+            RoutingProfile.CAR -> error("Auto routet über HERE/OSRM (getRoute)")
+        }
+    }
+
+    /**
+     * Daten des Fahrtenschreiber-Events `routeSource` für einen Rad-/Fuß-Abruf: vom Server nur der Hostname — die
+     * eingestellte Adresse kann Zugangsdaten enthalten.
+     */
+    internal fun routeSourceData(profile: RoutingProfile, requestUrl: HttpUrl, routes: Int): Map<String, Any?> =
+        mapOf("mode" to profile.mode.key, "profile" to profile.name, "routes" to routes, "host" to requestUrl.host)
+
+    private val modeRequestGate = Mutex()
+    private var lastModeRequestMs = 0L
+
+    /**
+     * @param asked schon gestellte Anfragen (URLs) über mehrere Aufrufe hinweg: dieselbe wird nicht wiederholt
+     * @param accept Antwort eines Dienstes annehmen? Sonst den nächsten fragen.
+     */
+    private suspend fun modeRoutes(
+        profile: RoutingProfile, from: LatLng, to: LatLng, courseDeg: Float?, asked: MutableSet<String> = mutableSetOf(),
+        accept: (List<Route>) -> Boolean = { true }
+    ): List<Route>? {
+        for (router in modeRouters(profile)) {
+            if (!asked.add(router.url(from, to, courseDeg))) continue
+            // Fair-Use der FOSSGIS-Server: höchstens 1 Anfrage/s je Nutzer. Wer schnell Rad/Fuß/Rad umschaltet, wartet
+            // hier — und der überholte Auftrag wird in der Pause abgebrochen, statt den Server zu fragen.
+            modeRequestGate.withLock {
+                delay(lastModeRequestMs + MODE_REQUEST_GAP_MS - System.currentTimeMillis())
+                // Abgebrochen (Moduswechsel, ✕), während der vorige Dienst hing: den nächsten nicht mehr fragen.
+                // delay() prüft das nicht, wenn die Pause schon um ist.
+                coroutineContext.ensureActive()
+                lastModeRequestMs = System.currentTimeMillis()
+            }
+            fetchModeRoutes(router, profile, from, to, courseDeg)?.takeIf(accept)?.let { return it }
+        }
+        return null
+    }
+
+    private suspend fun fetchModeRoutes(router: ModeRouter, profile: RoutingProfile, from: LatLng, to: LatLng, courseDeg: Float?): List<Route>? {
+        val startMs = System.currentTimeMillis()
+        val url = router.url(from, to, courseDeg).toHttpUrl()
+        val request = Request.Builder().url(url).header("User-Agent", de.dalang.nav.util.AppInfo.OPEN_DATA_USER_AGENT)
+            .apply { router.headers.forEach { (k, v) -> header(k, v) } }
+            // Zugangsdaten in der eingestellten Adresse (user:pass@): OkHttp schickt sie nicht von selbst mit
+            .apply { if (url.username.isNotEmpty()) header("Authorization", Credentials.basic(url.username, url.password)) }
+            .build()
+        val call = modeClient.newCall(request)
+        // Abbruch des Auftrags bricht auch die laufende Anfrage ab (statt sie bis zum Timeout hängen zu lassen)
+        val body = suspendCancellableCoroutine<String?> { cont ->
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (!call.isCanceled()) CrashLogger.logError("RouteRepository", "${router.source} request failed", e)
+                    cont.resume(null)
+                }
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    cont.resume(runCatching { response.use { it.body?.string() } }.getOrNull())
+                }
+            })
+        }
+        val routes = body?.let { runCatching { router.parse(it) }.getOrNull() }?.filter { it.geometry.size >= 2 }
+            ?.map { simplifySteps(it, profile.mode.guidance.mergeStepsBelowM) }
+        CrashLogger.log("RouteRepository: ${router.source} (${url.host}): ${routes?.size ?: "keine"} Route(n) in ${System.currentTimeMillis() - startMs} ms" +
+            (routes?.firstOrNull()?.let { ", ${it.distance.toInt()} m, ${it.steps.size} Steps" } ?: ": ${body?.take(150)}"))
+        TripRecorder.event("routeSource", router.source, routeSourceData(profile, url, routes?.size ?: 0))
+        return routes?.takeIf { it.isNotEmpty() }
+    }
+
+    /** HERE-Route (gewählte Alternative / Umleitung) aufs OSM-Netz legen, Rückfall wie Hauptroute. */
+    suspend fun snapToOsm(here: Route): Route = withContext(Dispatchers.IO) {
+        if (here.geometry.size < 2) return@withContext here
+        val (osm, plainOsrmBody) = matchHereToOsm(here)
+        (osm ?: enrichRouteWithOsrmLanes(here, here.geometry.first(), here.geometry.last(), plainOsrmBody))
+            .copy(alternatives = emptyList(), labels = here.labels)
+    }
+
+    /**
+     * Legt die HERE-Strecke aufs OSM-Netz (Verfahren: [OsmRouteMatcher]). Liefert die OSM-Route mit
+     * HERE-Dauer/Verkehr oder null (zu große Abweichung, OSRM-Fehler) — plus die Antwort der ersten,
+     * via-freien OSRM-Anfrage, die der Fallback für die Spur-Anreicherung wiederverwendet (keine
+     * Zusatzanfrage gegenüber früher).
+     */
+    internal suspend fun matchHereToOsm(here: Route, fetch: (String) -> String? = ::httpGet): Pair<Route?, String?> {
+        if (here.geometry.size < 2) return null to null
+        val hereCum = OsmRouteMatcher.cumulative(here.geometry)
+        val actionsAlong = here.steps.map { hereCum[OsmRouteMatcher.nearestIndex(here.geometry, it.maneuver.location)] }
+        var vias = emptyList<OsmRouteMatcher.Via>()
+        var plainBody: String? = null
+        val startMs = System.currentTimeMillis()
+        for (attempt in 0 until OsmRouteMatcher.MAX_REQUESTS) {
+            if (attempt > 0 && System.currentTimeMillis() - startMs > OSM_MATCH_BUDGET_MS) {
+                CrashLogger.log("RouteRepository: OSM-Anpassung Zeitbudget überschritten → HERE-Geometrie")
+                return null to plainBody
+            }
+            if (attempt > 0) delay(1100)  // Demo-Server-Policy: max. 1 Anfrage/s
+            val url = OsmRouteMatcher.osrmUrl(OSRM_BASE_URL, here.geometry, vias)
+            var body = fetch(url)
+            if (body == null && attempt == 0) {
+                // Erste Anfrage ohne Antwort (Timeout): einmal sofort wiederholen, sonst HERE-Geometrie mit
+                // englischen Instruktionen und ohne OSM-Spuren. Der Timeout selbst hält die 1-Anfrage/s-Policy ein.
+                CrashLogger.log("RouteRepository: OSRM ohne Antwort nach ${System.currentTimeMillis() - startMs} ms — 1 Retry")
+                body = fetch(url)
+            }
+            // "" = OSRM nicht erreichbar: Fallback holt keine Spuren nochmal (wieder bis 4 s)
+            if (attempt == 0) plainBody = body ?: ""
+            val osm = body?.let { parseOsrmRoute(it) }
+            if (osm == null || osm.geometry.size < 2) {
+                CrashLogger.log("RouteRepository: OSM-Anpassung gescheitert (Anfrage ${attempt + 1}, ${vias.size} Vias): ${body?.take(150)} → HERE-Geometrie")
+                TripRecorder.event("osmMatch", "fail", mapOf("attempt" to attempt + 1, "ms" to System.currentTimeMillis() - startMs, "noResponse" to (body == null)))
+                return null to plainBody
+            }
+            val dev = OsmRouteMatcher.deviations(here.geometry, osm.geometry)
+            val newVias = OsmRouteMatcher.viasForDeviations(here.geometry, dev, actionsAlong)
+            if (newVias.isEmpty()) {
+                val reason = OsmRouteMatcher.rejectReason(here, osm)
+                if (reason != null) {
+                    CrashLogger.log("RouteRepository: OSM-Anpassung verworfen ($reason, ${vias.size} Vias) → HERE-Geometrie")
+                    return null to plainBody
+                }
+                TripRecorder.event("osmMatch", "ok", mapOf("attempt" to attempt + 1, "ms" to System.currentTimeMillis() - startMs, "vias" to vias.size))
+                CrashLogger.log("RouteRepository: OSM-Anpassung ok nach ${attempt + 1} Anfrage(n), ${vias.size} Vias: " +
+                    "${osm.geometry.size} Punkte, ${osm.steps.size} Steps, ${osm.distance.toInt()} m (HERE ${here.distance.toInt()} m)")
+                return OsmRouteMatcher.merge(here, osm) to plainBody
+            }
+            vias = (vias + newVias).sortedBy { it.along }
+            CrashLogger.log("RouteRepository: OSM weicht bis ${dev.max().toInt()} m von HERE ab → ${vias.size} Vias")
+            if (vias.size > OsmRouteMatcher.MAX_VIAS) break
+        }
+        CrashLogger.log("RouteRepository: OSM-Anpassung nicht konvergiert (${vias.size} Vias) → HERE-Geometrie")
+        return null to plainBody
+    }
+
+    /** GET, Body auch bei HTTP-Fehler (OSRM schickt dann JSON mit code/message). */
+    private fun httpGet(url: String): String? = try {
+        val request = Request.Builder().url(url).header("User-Agent", "DaLang Navigation App").build()
+        osrmClient.newCall(request).execute().use { it.body?.string() }
+    } catch (e: Exception) {
+        CrashLogger.logError("RouteRepository", "OSRM request failed", e)
+        null
     }
 
     /**
      * Reichert eine HERE-Route mit Lane-Daten von OSRM an.
      * HERE REST API liefert keine Lane-Daten, aber OSRM hat sie aus OSM turn:lanes Tags.
      */
-    private suspend fun enrichRouteWithOsrmLanes(hereRoute: Route, from: LatLng, to: LatLng): Route {
+    private suspend fun enrichRouteWithOsrmLanes(hereRoute: Route, from: LatLng, to: LatLng, osrmBody: String? = null): Route {
         try {
-            // OSRM nur für Lane-Daten abfragen
-            val osrmLanes = getOsrmLaneData(from, to)
-            if (osrmLanes.isEmpty()) {
-                CrashLogger.log("RouteRepository: No OSRM lane data available")
+            // OSRM nur für Lane-Daten (Antwort aus matchHereToOsm wiederverwenden, sonst neu holen)
+            val (osrmLanes, motorwaySegments) = osrmBody?.let { parseOsrmLaneData(it) } ?: getOsrmLaneData(from, to)
+            if (osrmLanes.isEmpty() && motorwaySegments.isEmpty()) {
+                CrashLogger.log("RouteRepository: No OSRM lane/road-class data available")
                 return hereRoute
             }
 
-            CrashLogger.log("RouteRepository: Enriching HERE route with ${osrmLanes.size} OSRM lane infos")
+            CrashLogger.log("RouteRepository: Enriching HERE route with ${osrmLanes.size} OSRM lane infos, ${motorwaySegments.size} motorway steps")
 
-            // Lane-Daten den HERE-Steps zuordnen basierend auf Location-Nähe
+            // Lane-Daten per Manöver-Nähe, Straßentyp per Geometrie-Nähe (Mitte des HERE-Steps
+            // liegt auf einem OSRM-Motorway-Step) zuordnen.
             val enrichedSteps = hereRoute.steps.map { step ->
                 val nearestLaneInfo = findNearestLaneInfo(step.maneuver.location, osrmLanes)
-                if (nearestLaneInfo != null) {
-                    step.copy(laneInfo = nearestLaneInfo)
-                } else {
-                    step
-                }
+                val mid = step.geometry.getOrNull(step.geometry.size / 2)
+                val onMotorway = mid?.let { m -> motorwaySegments.any { seg -> distanceToPolyline(m, seg) < 40.0 } }
+                step.copy(laneInfo = nearestLaneInfo ?: step.laneInfo, isMotorway = onMotorway)
             }
 
             return hereRoute.copy(steps = enrichedSteps)
@@ -175,7 +404,7 @@ class RouteRepository {
     /**
      * Holt nur Lane-Daten von OSRM (ohne die Route selbst zu verwenden)
      */
-    private fun getOsrmLaneData(from: LatLng, to: LatLng): List<Pair<LatLng, LaneInfo>> {
+    private fun getOsrmLaneData(from: LatLng, to: LatLng): Pair<List<Pair<LatLng, LaneInfo>>, List<List<LatLng>>> {
         try {
             val url = "$OSRM_BASE_URL/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}" +
                     "?overview=false&geometries=geojson&steps=true"
@@ -185,27 +414,28 @@ class RouteRepository {
                 .header("User-Agent", "DaLang Navigation App")
                 .build()
 
-            val response = client.newCall(request).execute()
-            val body = response.body?.string() ?: return emptyList()
+            val response = osrmClient.newCall(request).execute()
+            val body = response.body?.string() ?: return emptyList<Pair<LatLng, LaneInfo>>() to emptyList()
 
             return parseOsrmLaneData(body)
         } catch (e: Exception) {
             CrashLogger.logError("RouteRepository", "OSRM lane fetch failed", e)
-            return emptyList()
+            return emptyList<Pair<LatLng, LaneInfo>>() to emptyList()
         }
     }
 
     /**
      * Parst nur die Lane-Daten aus OSRM Response (Location + LaneInfo Paare)
      */
-    private fun parseOsrmLaneData(json: String): List<Pair<LatLng, LaneInfo>> {
+    internal fun parseOsrmLaneData(json: String): Pair<List<Pair<LatLng, LaneInfo>>, List<List<LatLng>>> {
         val result = mutableListOf<Pair<LatLng, LaneInfo>>()
+        val motorway = mutableListOf<List<LatLng>>()
         try {
             val obj = JSONObject(json)
-            if (obj.getString("code") != "Ok") return emptyList()
+            if (obj.getString("code") != "Ok") return result to motorway
 
             val routes = obj.getJSONArray("routes")
-            if (routes.length() == 0) return emptyList()
+            if (routes.length() == 0) return result to motorway
 
             val route = routes.getJSONObject(0)
             val legs = route.getJSONArray("legs")
@@ -216,20 +446,49 @@ class RouteRepository {
 
                 for (stepIdx in 0 until steps.length()) {
                     val step = steps.getJSONObject(stepIdx)
-                    val laneInfo = extractOsrmLaneInfo(step) ?: continue
-
-                    // Location aus maneuver extrahieren
-                    val maneuver = step.getJSONObject("maneuver")
-                    val location = maneuver.getJSONArray("location")
-                    val latLng = LatLng(location.getDouble(1), location.getDouble(0))
-
-                    result.add(latLng to laneInfo)
+                    if (isOsrmMotorwayStep(step)) {
+                        step.optJSONObject("geometry")?.optJSONArray("coordinates")?.let { c ->
+                            motorway.add((0 until c.length()).map { i ->
+                                c.getJSONArray(i).let { LatLng(it.getDouble(1), it.getDouble(0)) }
+                            })
+                        }
+                    }
+                    // Spuren ALLER Intersections mit ihrem Ort sammeln (OSRM: lanes gelten für genau
+                    // diese Kreuzung). Vorher: nur letzte Intersection, abgelegt unter dem Step-START
+                    // -> Spuren landeten beim falschen Manöver.
+                    val ints = step.optJSONArray("intersections") ?: continue
+                    for (k in 0 until ints.length()) {
+                        val inter = ints.getJSONObject(k)
+                        val info = parseIntersectionLanes(inter) ?: continue
+                        val loc = inter.getJSONArray("location").let { LatLng(it.getDouble(1), it.getDouble(0)) }
+                        result.add(loc to info)
+                    }
                 }
             }
         } catch (e: Exception) {
             CrashLogger.logError("RouteRepository", "Parse OSRM lane data failed", e)
         }
-        return result
+        return result to motorway
+    }
+
+    /** OSRM-Car-Profil markiert motorway/motorway_link (OSM highway=*) in intersections[0].classes. */
+    private fun isOsrmMotorwayStep(step: JSONObject): Boolean =
+        step.optJSONArray("intersections")?.optJSONObject(0)?.let { isOsrmMotorwayIntersection(it) } ?: false
+
+    /** classes = Klassen der Straße, die die Kreuzung verlässt (OSRM-Doku Intersection). */
+    private fun isOsrmMotorwayIntersection(intersection: JSONObject): Boolean {
+        val classes = intersection.optJSONArray("classes") ?: return false
+        return (0 until classes.length()).any { classes.optString(it) == "motorway" }
+    }
+
+    private fun distanceToPolyline(p: LatLng, line: List<LatLng>): Double {
+        if (line.size == 1) return p.distanceTo(line[0])
+        return line.zipWithNext().minOfOrNull { (a, b) ->
+            val dx = b.lng - a.lng; val dy = b.lat - a.lat
+            val lenSq = dx * dx + dy * dy
+            val t = if (lenSq < 1e-12) 0.0 else (((p.lng - a.lng) * dx + (p.lat - a.lat) * dy) / lenSq).coerceIn(0.0, 1.0)
+            p.distanceTo(LatLng(a.lat + t * dy, a.lng + t * dx))
+        } ?: Double.MAX_VALUE
     }
 
     /**
@@ -248,17 +507,17 @@ class RouteRepository {
      * Holt Route mit Alternativen von HERE.
      * Gibt Pair zurück: (Hauptroute, Liste von Alternativ-Routen)
      */
-    private suspend fun getRouteFromHereWithAlternatives(from: LatLng, to: LatLng): Pair<Route, List<Route>>? {
+    private suspend fun getRouteFromHereWithAlternatives(from: LatLng, to: LatLng, courseDeg: Float? = null): Pair<Route, List<Route>>? {
         try {
             val apiKey = HereConfig.getApiKey()
 
             // HERE Routing v8 API mit alternatives=3
             val url = "${HereConfig.ROUTING_BASE_URL}/routes" +
-                    "?origin=${from.lat},${from.lng}" +
+                    "?origin=${hereOrigin(from, courseDeg)}" +
                     "&destination=${to.lat},${to.lng}" +
                     "&transportMode=car" +
                     "&alternatives=3" +
-                    "&return=polyline,actions,instructions,summary,typicalDuration,turnByTurnActions" +
+                    "&return=polyline,actions,instructions,summary,typicalDuration,turnByTurnActions,routeLabels" +
                     "&spans=names,length,duration,speedLimit,maxSpeed,dynamicSpeedInfo" +
                     "&apiKey=$apiKey"
 
@@ -277,7 +536,7 @@ class RouteRepository {
 
             HereConfig.incrementUsage()
 
-            return parseHereRoutesWithAlternatives(body, from)
+            return parseHereRoutesWithAlternatives(body, from)?.also { (main, alts) -> TripRecorder.hereRoutes(from, to, courseDeg, listOf(main) + alts) }
         } catch (e: Exception) {
             CrashLogger.logError("RouteRepository", "HERE routing with alternatives failed", e)
             return null
@@ -287,7 +546,7 @@ class RouteRepository {
     /**
      * Parst HERE Response mit mehreren Routen.
      */
-    private fun parseHereRoutesWithAlternatives(json: String, origin: LatLng): Pair<Route, List<Route>>? {
+    internal fun parseHereRoutesWithAlternatives(json: String, origin: LatLng): Pair<Route, List<Route>>? {
         try {
             val obj = JSONObject(json)
             if (!obj.has("routes")) return null
@@ -315,166 +574,11 @@ class RouteRepository {
         }
     }
 
-    /**
-     * Analysiert Alternativen und findet Abzweigpunkte.
-     * Filtert sinnlose Alternativen (z.B. Ausfahrt und wieder Auffahrt auf gleiche Autobahn).
-     */
-    private fun processAlternatives(mainRoute: Route, alternatives: List<Route>): List<AlternativeRoute> {
-        val result = mutableListOf<AlternativeRoute>()
-
-        for (alt in alternatives) {
-            // Differenz zur Hauptroute berechnen
-            val durationDiff = alt.duration - mainRoute.duration
-
-            // Filter: nicht doppelt so lang wie Hauptroute UND mindestens 90s anders.
-            // Why: <90s ist im echten Verkehr Rauschen — der User soll nicht zwischen
-            // zwei "1-min-Alternativen" wählen müssen.
-            val maxDurationDiff = mainRoute.duration  // Max 100% länger
-            if (durationDiff > maxDurationDiff || kotlin.math.abs(durationDiff) < 90) {
-                continue
-            }
-
-            // Abzweigpunkt finden: Wo divergiert die Alternative von der Hauptroute?
-            val divergeResult = findDivergencePoint(mainRoute.geometry, alt.geometry)
-            if (divergeResult == null) {
-                continue
-            }
-
-            val (divergeIndex, convergIndex, altDivergeIndex, altConvergeIndex) = divergeResult
-
-            // Nur anzeigen wenn Abzweigung sinnvoll ist (nicht zu früh, nicht zu spät)
-            if (divergeIndex < 5 || divergeIndex > mainRoute.geometry.size - 20) {
-                continue
-            }
-
-            // Abweichenden Teil extrahieren
-            val divergingGeometry = if (altDivergeIndex < altConvergeIndex && altConvergeIndex <= alt.geometry.size) {
-                alt.geometry.subList(altDivergeIndex, altConvergeIndex.coerceAtMost(alt.geometry.size))
-            } else {
-                continue
-            }
-
-            // Filter: Abweichender Teil muss substanziell sein
-            if (divergingGeometry.size < 10) {
-                continue
-            }
-
-            result.add(AlternativeRoute(
-                divergePoint = mainRoute.geometry[divergeIndex],
-                divergePointIndex = divergeIndex,
-                geometry = alt.geometry,
-                divergingGeometry = divergingGeometry,
-                duration = alt.duration,
-                durationDifference = durationDiff,
-                distance = alt.distance,
-                steps = alt.steps,
-                hasTrafficData = alt.hasTrafficData,
-                typicalDuration = alt.typicalDuration,
-                trafficSegments = alt.trafficSegments
-            ))
+    /** Vorschau-Alternativen gegenüber der (OSM-)Hauptroute, Filter in Metern: [RouteAlternatives.filterPreview]. */
+    internal fun processAlternatives(mainRoute: Route, alternatives: List<Route>): List<AlternativeRoute> =
+        RouteAlternatives.filterPreview(mainRoute, alternatives).also {
+            CrashLogger.log("RouteRepository: ${it.size} alternatives after filter (raw=${alternatives.size})")
         }
-
-        // Cap auf 2 Alternativen — mehr wird in der UI redundant.
-        // Bevorzuge Alternativen mit kleiner |Differenz| (= ähnlich schnell, aber distinct genug).
-        val capped = result
-            .sortedBy { kotlin.math.abs(it.durationDifference) }
-            .take(2)
-
-        CrashLogger.log("RouteRepository: ${capped.size} alternatives after filter+cap (raw=${result.size})")
-        return capped
-    }
-
-    /**
-     * Promotet eine Alternative zur neuen Hauptroute, ohne neuen API-Call.
-     * Die alte Hauptroute und die übrigen Alternativen werden relativ zur
-     * neuen Hauptroute neu als Alternativen klassifiziert.
-     */
-    fun promoteAlternativeToMain(currentRoute: Route, alternativeIndex: Int): Route? {
-        val alternatives = currentRoute.alternatives
-        if (alternativeIndex !in alternatives.indices) {
-            CrashLogger.log("RouteRepository: promote — invalid index $alternativeIndex")
-            return null
-        }
-
-        val selected = alternatives[alternativeIndex]
-        val newMain = Route(
-            distance = selected.distance,
-            duration = selected.duration,
-            geometry = selected.geometry,
-            steps = selected.steps,
-            hasTrafficData = selected.hasTrafficData,
-            typicalDuration = selected.typicalDuration,
-            trafficSegments = selected.trafficSegments,
-            alternatives = emptyList()
-        )
-
-        val candidates = mutableListOf<Route>()
-        candidates += currentRoute.copy(alternatives = emptyList())
-        alternatives.forEachIndexed { i, alt ->
-            if (i != alternativeIndex) {
-                candidates += Route(
-                    distance = alt.distance,
-                    duration = alt.duration,
-                    geometry = alt.geometry,
-                    steps = alt.steps,
-                    hasTrafficData = alt.hasTrafficData,
-                    typicalDuration = alt.typicalDuration,
-                    trafficSegments = alt.trafficSegments
-                )
-            }
-        }
-
-        val newAlternatives = processAlternatives(newMain, candidates)
-        CrashLogger.log("RouteRepository: promoted alt $alternativeIndex; ${newAlternatives.size} alternatives remain")
-        return newMain.copy(alternatives = newAlternatives)
-    }
-
-    /**
-     * Findet den Punkt wo zwei Routen divergieren und wieder zusammenkommen.
-     * Gibt (mainDivergeIdx, mainConvergeIdx, altDivergeIdx, altConvergeIdx) zurück.
-     */
-    private fun findDivergencePoint(mainGeom: List<LatLng>, altGeom: List<LatLng>): IntArray? {
-        val threshold = 50.0 // Meter - Punkte näher als das gelten als "gleich"
-
-        // Divergenzpunkt finden (wo Routen auseinander gehen)
-        var divergeMainIdx = 0
-        var divergeAltIdx = 0
-
-        for (i in mainGeom.indices) {
-            if (i >= altGeom.size) break
-            val dist = mainGeom[i].distanceTo(altGeom[i])
-            if (dist > threshold) {
-                divergeMainIdx = i
-                divergeAltIdx = i
-                break
-            }
-        }
-
-        // Konvergenzpunkt finden (wo Routen wieder zusammenkommen)
-        // Suche vom Ende rückwärts
-        var convergeMainIdx = mainGeom.size - 1
-        var convergeAltIdx = altGeom.size - 1
-
-        for (i in 0 until minOf(mainGeom.size, altGeom.size)) {
-            val mainIdx = mainGeom.size - 1 - i
-            val altIdx = altGeom.size - 1 - i
-            if (mainIdx < 0 || altIdx < 0) break
-
-            val dist = mainGeom[mainIdx].distanceTo(altGeom[altIdx])
-            if (dist > threshold) {
-                convergeMainIdx = mainIdx + 1
-                convergeAltIdx = altIdx + 1
-                break
-            }
-        }
-
-        // Sanity check
-        if (divergeMainIdx >= convergeMainIdx || divergeAltIdx >= convergeAltIdx) {
-            return null
-        }
-
-        return intArrayOf(divergeMainIdx, convergeMainIdx, divergeAltIdx, convergeAltIdx)
-    }
 
     private suspend fun getRouteFromHere(from: LatLng, to: LatLng): Route? {
         val result = getRouteFromHereWithAlternatives(from, to)
@@ -538,12 +642,15 @@ class RouteRepository {
             // Actions/Instructions parsen
             val steps = mutableListOf<RouteStep>()
             val actions = section.optJSONArray("actions")
+            val roads = hereRoadNames(section, actions?.length() ?: 0)
 
             if (actions != null) {
                 for (i in 0 until actions.length()) {
                     val action = actions.getJSONObject(i)
                     val actionType = action.getString("action")
-                    val instruction = action.optString("instruction", "")
+                    // Straßenname statt englischer HERE-Instruktion ("Turn right onto …" verwirft toGermanInstruction),
+                    // damit auch ohne OSM-Abgleich "Rechts abbiegen auf <Straße>" kommt
+                    val instruction = roads[i] ?: action.optString("instruction", "")
                     val actionDuration = action.optDouble("duration", 0.0)
                     val actionLength = action.optDouble("length", 0.0)
 
@@ -608,6 +715,14 @@ class RouteRepository {
             // Traffic-Segmente aus spans parsen
             val trafficSegments = parseTrafficSpans(section)
 
+            // routeLabels (Routen-Ebene): [{label_type, name: {value, language}}], max. 2 je Route
+            val labels = route.optJSONArray("routeLabels")?.let { arr ->
+                (0 until arr.length()).mapNotNull { i ->
+                    val l = arr.optJSONObject(i) ?: return@mapNotNull null
+                    (l.optJSONObject("name") ?: l.optJSONObject("routeNumber"))?.optString("value")?.takeIf { it.isNotBlank() }
+                }
+            } ?: emptyList()
+
             return Route(
                 distance = distance,
                 duration = duration,
@@ -615,11 +730,32 @@ class RouteRepository {
                 steps = steps,
                 hasTrafficData = trafficSegments.isNotEmpty(),
                 typicalDuration = typicalDuration,
-                trafficSegments = trafficSegments
+                trafficSegments = trafficSegments,
+                labels = labels
             )
         } catch (e: Exception) {
             CrashLogger.logError("RouteRepository", "Parse HERE route failed: ${e.javaClass.simpleName}: ${e.message}", e)
             return null
+        }
+    }
+
+    /**
+     * Straßenname je Eintrag von `actions` aus `turnByTurnActions` (return=turnByTurnActions): nextRoad.name bzw. .number
+     * ([{value, language}], beste Sprache zuerst — https://docs.here.com/routing/docs/routing-v8-action), bei arrive currentRoad.
+     * Zuordnung über offset, sonst über den Index bei gleicher Länge; null = keiner.
+     */
+    internal fun hereRoadNames(section: JSONObject, n: Int): List<String?> {
+        val tbt = section.optJSONArray("turnByTurnActions") ?: return List(n) { null }
+        val actions = section.optJSONArray("actions")
+        fun first(arr: org.json.JSONArray?) = arr?.optJSONObject(0)?.optString("value")?.takeIf { it.isNotBlank() }
+        fun name(o: JSONObject) = (o.optJSONObject("nextRoad") ?: o.optJSONObject("currentRoad").takeIf { o.optString("action") == "arrive" })
+            ?.let { first(it.optJSONArray("name")) ?: first(it.optJSONArray("number")) }
+        val entries = (0 until tbt.length()).mapNotNull { tbt.optJSONObject(it) }
+        val byOffset = entries.filter { it.has("offset") }.associate { it.optInt("offset") to name(it) }
+        return List(n) { i ->
+            val a = actions?.optJSONObject(i)
+            a?.takeIf { it.has("offset") }?.let { byOffset[it.optInt("offset")] }
+                ?: entries.getOrNull(i)?.takeIf { entries.size == n }?.let { name(it) }
         }
     }
 
@@ -637,10 +773,15 @@ class RouteRepository {
                 "uTurnLeft", "uTurnRight" -> "turn" to "uturn"
                 else -> "turn" to direction
             }
+            "uTurn" -> "turn" to "uturn"  // falls HERE die Wende als eigene Action liefert
             "continue" -> "continue" to null
             "roundaboutEnter" -> "roundabout" to null
             "roundaboutExit" -> "exit roundabout" to null
             "ramp" -> "on ramp" to direction
+            // HERE "keep" = Spur halten an Kreuz/Gabelung, "exit" = Ausfahrt. Bisher unbekannt ->
+            // modifier null -> als irrelevant übersprungen: keine Ansage an Autobahnkreuzen/Ausfahrten.
+            "keep" -> "fork" to when (direction) { "left" -> "left"; "right" -> "right"; else -> null }
+            "exit" -> "off ramp" to when (direction) { "left" -> "slight left"; else -> "slight right" }
             "merge" -> "merge" to direction
             "highway" -> "new name" to null
             else -> action to null
@@ -731,10 +872,27 @@ class RouteRepository {
         return merged
     }
 
-    private suspend fun getRouteFromOsrm(from: LatLng, to: LatLng): Route? {
+    /**
+     * HERE-Origin mit Fahrtrichtung: ohne Kurs plant HERE beim Recalc gern ab der Gegenrichtung (die neue Route
+     * beginnt dann mit einer Wende). HERE Routing v8: `origin=lat,lng;course=<int>`,
+     * "angle counted clockwise, 0 is north and 90 is east" — https://docs.here.com/routing/docs/routing-v8-gps-waypoints
+     * (Recalc-Beispiel mit course: https://docs.here.com/routing/docs/routing-v8-adjust-route-after-deviation).
+     */
+    internal fun hereOrigin(from: LatLng, courseDeg: Float?): String =
+        "${from.lat},${from.lng}" + (courseDeg?.let { ";course=${Math.round(it).mod(360)}" } ?: "")
+
+    /**
+     * OSRM-Fallback analog: `bearings={value},{range};…` je Koordinate, "integer 0 .. 360,integer 0 .. 180",
+     * leeres Element = Default (Ziel) — https://project-osrm.org/docs/v5.24.0/api/#general-options
+     */
+    internal fun osrmRouteUrl(from: LatLng, to: LatLng, courseDeg: Float?): String =
+        "$OSRM_BASE_URL/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}" +
+            "?overview=full&geometries=geojson&steps=true&annotations=true" +
+            (courseDeg?.let { "&bearings=${Math.round(it).mod(360)},$OSRM_BEARING_RANGE_DEG;" } ?: "")
+
+    private suspend fun getRouteFromOsrm(from: LatLng, to: LatLng, courseDeg: Float? = null): Route? {
         try {
-            val url = "$OSRM_BASE_URL/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}" +
-                    "?overview=full&geometries=geojson&steps=true&annotations=true"
+            val url = osrmRouteUrl(from, to, courseDeg)
 
             val request = Request.Builder()
                 .url(url)
@@ -751,7 +909,10 @@ class RouteRepository {
         }
     }
 
-    private fun parseOsrmRoute(json: String): Route? {
+    internal fun parseOsrmRoute(json: String): Route? = parseOsrmRoutes(json, 1)?.firstOrNull()
+
+    /** Bis zu [max] Routen der Antwort (mit alternatives=true mehrere: FOSSGIS Rad/Fuß); null = Fehlerantwort oder keine Route. */
+    internal fun parseOsrmRoutes(json: String, max: Int = Int.MAX_VALUE): List<Route>? {
         try {
             val obj = JSONObject(json)
             if (obj.getString("code") != "Ok") return null
@@ -759,7 +920,15 @@ class RouteRepository {
             val routes = obj.getJSONArray("routes")
             if (routes.length() == 0) return null
 
-            val route = routes.getJSONObject(0)
+            val hasClasses = json.contains("\"classes\"")
+            return (0 until minOf(routes.length(), max)).map { parseOsrmRouteObject(routes.getJSONObject(it), hasClasses) }
+        } catch (e: Exception) {
+            CrashLogger.logError("RouteRepository", "Parse OSRM route failed", e)
+            return null
+        }
+    }
+
+    private fun parseOsrmRouteObject(route: JSONObject, hasClasses: Boolean): Route {
             val distance = route.getDouble("distance")
             val duration = route.getDouble("duration")
 
@@ -772,7 +941,8 @@ class RouteRepository {
                 geometry.add(LatLng(coord.getDouble(1), coord.getDouble(0)))
             }
 
-            // Schritte parsen
+            // Schritte parsen. router.project-osrm.org liefert (Stand 2026-11) überhaupt keine
+            // intersection-classes → Straßentyp dann unbekannt (null) statt "keine Autobahn".
             val legs = route.getJSONArray("legs")
             val steps = mutableListOf<RouteStep>()
 
@@ -780,43 +950,11 @@ class RouteRepository {
                 val leg = legs.getJSONObject(legIdx)
                 val legSteps = leg.getJSONArray("steps")
 
+                var lanesForNextManeuver: LaneInfo? = null  // Lanes kurz vor dem Step-Ende gelten fürs nächste Manöver
                 for (stepIdx in 0 until legSteps.length()) {
-                    val step = legSteps.getJSONObject(stepIdx)
-                    val maneuverObj = step.getJSONObject("maneuver")
-                    val location = maneuverObj.getJSONArray("location")
-
-                    val stepGeometryObj = step.getJSONObject("geometry")
-                    val stepCoordinates = stepGeometryObj.getJSONArray("coordinates")
-                    val stepGeometry = mutableListOf<LatLng>()
-                    for (i in 0 until stepCoordinates.length()) {
-                        val coord = stepCoordinates.getJSONArray(i)
-                        stepGeometry.add(LatLng(coord.getDouble(1), coord.getDouble(0)))
-                    }
-
-                    // Lane-Info aus intersections extrahieren (OSRM liefert lanes aus OSM turn:lanes Tag)
-                    val laneInfo = extractOsrmLaneInfo(step)
-
-                    // Kreisverkehr-Ausfahrt extrahieren (OSRM liefert "exit" bei roundabout/rotary)
-                    val maneuverType = maneuverObj.getString("type")
-                    val exitNumber = if (maneuverType in listOf("roundabout", "rotary", "exit roundabout", "exit rotary")) {
-                        maneuverObj.optInt("exit", 0).takeIf { it > 0 }
-                    } else null
-
-                    steps.add(
-                        RouteStep(
-                            instruction = step.optString("name", ""),
-                            distance = step.getDouble("distance"),
-                            duration = step.getDouble("duration"),
-                            maneuver = Maneuver(
-                                type = maneuverType,
-                                modifier = maneuverObj.optString("modifier", null),
-                                location = LatLng(location.getDouble(1), location.getDouble(0)),
-                                exit = exitNumber
-                            ),
-                            geometry = stepGeometry,
-                            laneInfo = laneInfo
-                        )
-                    )
+                    val (parts, carry) = parseOsrmStep(legSteps.getJSONObject(stepIdx), lanesForNextManeuver, hasClasses)
+                    steps += parts
+                    lanesForNextManeuver = carry
                 }
             }
 
@@ -827,85 +965,166 @@ class RouteRepository {
                 steps = steps,
                 hasTrafficData = false
             )
-        } catch (e: Exception) {
-            CrashLogger.logError("RouteRepository", "Parse OSRM route failed", e)
-            return null
+    }
+
+    /** Spuren an EINER OSRM-Intersection (gelten laut OSRM-Doku für genau diese Kreuzung). */
+    private fun parseIntersectionLanes(intersection: JSONObject): LaneInfo? {
+        val lanesArray = intersection.optJSONArray("lanes") ?: return null
+        if (lanesArray.length() == 0) return null
+        val lanes = mutableListOf<Lane>()
+        var recommendedIndex = -1
+        for (j in 0 until lanesArray.length()) {
+            val laneObj = lanesArray.getJSONObject(j)
+            val isValid = laneObj.optBoolean("valid", false)
+            // indications: ALLE Richtungen pro Spur, z.B. ["straight", "right"]
+            val indications = laneObj.optJSONArray("indications")
+            val directions = if (indications != null && indications.length() > 0) {
+                (0 until indications.length()).map { idx -> mapOsrmLaneDirection(indications.getString(idx)) }
+            } else {
+                listOf("straight")
+            }
+            if (isValid && recommendedIndex == -1) recommendedIndex = j
+            lanes.add(Lane(directions = directions, isRecommended = isValid))
+        }
+        return LaneInfo(lanes = lanes, recommendedLaneIndex = recommendedIndex)
+    }
+
+    /**
+     * Ein OSRM-Step → ein oder mehrere RouteSteps. OSRM unterdrückt "geradeaus weiter" an
+     * Spuraufteilungen (Autobahnkreuz, Gabelung) — dort fehlt sonst die
+     * Spuranzeige. Solche Intersections werden zu eigenen "fork"-Steps mit ihren Spuren.
+     * Rückgabe: (Steps, Spuren der letzten Spur-Kreuzung <= 200 m vor Step-Ende fürs nächste Manöver).
+     */
+    private fun parseOsrmStep(step: JSONObject, lanesBefore: LaneInfo?, hasClasses: Boolean): Pair<List<RouteStep>, LaneInfo?> {
+        val maneuverObj = step.getJSONObject("maneuver")
+        val rawType = maneuverObj.getString("type")
+        val (type, modifier) = normalizeOsrmManeuver(rawType, maneuverObj.optString("modifier", null))
+        // Kreisverkehr-Ausfahrt extrahieren (OSRM liefert "exit" bei roundabout/rotary)
+        val exitNumber = if (rawType in listOf("roundabout", "rotary", "exit roundabout", "exit rotary")) {
+            maneuverObj.optInt("exit", 0).takeIf { it > 0 }
+        } else null
+        val geometry = step.getJSONObject("geometry").getJSONArray("coordinates").let { c ->
+            (0 until c.length()).map { c.getJSONArray(it).toLatLng() }
+        }
+        val ints = step.optJSONArray("intersections")
+        val inter = (0 until (ints?.length() ?: 0)).map { ints!!.getJSONObject(it) }
+        val name = step.optString("name", "")
+        fun motorway(i: JSONObject?) = if (hasClasses) i?.let { isOsrmMotorwayIntersection(it) } ?: false else null
+
+        // Spuraufteilungen innerhalb des Steps (k >= 1; k = 0 ist das Manöver selbst)
+        data class Split(val k: Int, val loc: LatLng, val lanes: LaneInfo, val side: String, val geomIdx: Int)
+        val splits = mutableListOf<Split>()
+        var searchFrom = 0
+        for (k in 1 until inter.size) {
+            val lanes = parseIntersectionLanes(inter[k]) ?: continue
+            val side = laneForkSide(lanes) ?: continue
+            val loc = inter[k].getJSONArray("location").toLatLng()
+            // gleiche Aufteilung an direkt aufeinanderfolgenden Knoten nur einmal
+            val prev = splits.lastOrNull()
+            if (prev != null && prev.lanes.lanes.size == lanes.lanes.size && prev.loc.distanceTo(loc) < 150.0) continue
+            val gi = (searchFrom until geometry.size).minByOrNull { geometry[it].distanceTo(loc) } ?: continue
+            if (gi == 0 || gi >= geometry.size - 1) continue
+            searchFrom = gi
+            splits += Split(k, loc, lanes, side, gi)
+        }
+
+        val cuts = listOf(0) + splits.map { it.geomIdx } + listOf(geometry.size - 1)
+        val cum = OsmRouteMatcher.cumulative(geometry)
+        val total = cum.lastOrNull() ?: 0.0
+        val stepDistance = step.getDouble("distance")
+        val stepDuration = step.getDouble("duration")
+        val parts = (0 until cuts.size - 1).map { p ->
+            val share = if (total > 0) (cum[cuts[p + 1]] - cum[cuts[p]]) / total else if (p == 0) 1.0 else 0.0
+            val partGeom = geometry.subList(cuts[p], cuts[p + 1] + 1)
+            if (p == 0) {
+                RouteStep(
+                    instruction = name,
+                    distance = stepDistance * share,
+                    duration = stepDuration * share,
+                    maneuver = Maneuver(type, modifier, maneuverObj.getJSONArray("location").toLatLng(), exitNumber),
+                    geometry = partGeom,
+                    // Lane-Info aus intersections[0] = Kreuzung des Manövers (OSM turn:lanes)
+                    laneInfo = inter.firstOrNull()?.let { parseIntersectionLanes(it) } ?: lanesBefore,
+                    isMotorway = motorway(inter.firstOrNull())
+                )
+            } else {
+                val s = splits[p - 1]
+                CrashLogger.log("RouteRepository: Spuraufteilung als fork ${s.side} auf '$name' @ ${s.loc.lat},${s.loc.lng}: " +
+                    s.lanes.lanes.joinToString("|") { it.directions.joinToString("+") + if (it.isRecommended) "*" else "" })
+                RouteStep(
+                    instruction = name,
+                    distance = stepDistance * share,
+                    duration = stepDuration * share,
+                    maneuver = Maneuver("fork", s.side, s.loc),
+                    geometry = partGeom,
+                    laneInfo = s.lanes,
+                    isMotorway = motorway(inter[s.k])
+                )
+            }
+        }
+
+        // Nur Zwischenkreuzungen (nicht das eigene Manöver: sonst erschienen z. B. Ausfahrt-Spuren
+        // nochmal am Rampenende) und nur aussagekräftige Spuren (nicht alle empfohlen: sonst
+        // lauter Geradeaus-Spuren vor einem Rechtsabbiegen)
+        val end = geometry.lastOrNull()
+        val carry = (inter.size - 1 downTo 1)
+            .firstNotNullOfOrNull { k -> parseIntersectionLanes(inter[k])?.let { inter[k] to it } }
+            ?.takeIf { (i, lanes) ->
+                lanes.lanes.any { !it.isRecommended } &&
+                    end != null && i.getJSONArray("location").toLatLng().distanceTo(end) <= 200.0
+            }
+            ?.second
+        return parts to carry
+    }
+
+    /**
+     * Spuren, an denen sich die Fahrbahn aufteilt (>= 2 nicht empfohlene Spuren, die nur geradeaus/
+     * leicht abzweigen — keine Abbiegespuren einer Stadtkreuzung) und die empfohlenen Spuren
+     * zusammenhängend links oder rechts liegen → "left"/"right" (wie HERE "keep"), sonst null.
+     */
+    private fun laneForkSide(info: LaneInfo): String? {
+        val rec = info.lanes.map { it.isRecommended }
+        val notRec = info.lanes.filter { !it.isRecommended }
+        if (notRec.size < 2 || notRec.size == info.lanes.size) return null
+        if (notRec.any { lane -> lane.directions.any { it !in setOf("straight", "slightLeft", "slightRight") } }) return null
+        val first = rec.indexOf(true)
+        val last = rec.lastIndexOf(true)
+        if ((first..last).any { !rec[it] }) return null
+        return when {
+            first == 0 -> "left"
+            last == rec.lastIndex -> "right"
+            else -> null
         }
     }
 
     /**
-     * Extrahiert Lane-Info aus OSRM step.intersections[].lanes
-     * OSRM liefert Spurinformationen aus OSM turn:lanes Tags
-     *
-     * WICHTIG: Wir nehmen die LETZTE intersection mit lanes, da diese
-     * die Spuren direkt vor dem Manöver beschreibt (nicht die erste!)
+     * OSRM-Manöver auf die Typen abbilden, die NavigationState/NavigationPanel kennen
+     * (dort aus der HERE-Zeit: fork nur left/right, "end of road"/"continue left" unbekannt).
      */
-    private fun extractOsrmLaneInfo(step: JSONObject): LaneInfo? {
-        try {
-            val intersections = step.optJSONArray("intersections") ?: return null
-
-            // LETZTE Intersection mit lanes nehmen (direkt vor dem Manöver!)
-            // Rückwärts durch die Intersections gehen
-            var bestLaneInfo: LaneInfo? = null
-            var bestIntersectionIdx = -1
-
-            for (i in intersections.length() - 1 downTo 0) {
-                val intersection = intersections.getJSONObject(i)
-                val lanesArray = intersection.optJSONArray("lanes") ?: continue
-
-                if (lanesArray.length() == 0) continue
-
-                val lanes = mutableListOf<Lane>()
-                var recommendedIndex = -1
-
-                for (j in 0 until lanesArray.length()) {
-                    val laneObj = lanesArray.getJSONObject(j)
-                    val isValid = laneObj.optBoolean("valid", false)
-
-                    // indications ist ein Array von ALLEN Richtungen pro Spur
-                    // z.B. ["straight", "right"] für eine Spur die geradeaus ODER rechts führt
-                    val indications = laneObj.optJSONArray("indications")
-                    val directions = if (indications != null && indications.length() > 0) {
-                        (0 until indications.length()).map { idx ->
-                            mapOsrmLaneDirection(indications.getString(idx))
-                        }
-                    } else {
-                        listOf("straight")
-                    }
-
-                    if (isValid && recommendedIndex == -1) {
-                        recommendedIndex = j
-                    }
-
-                    lanes.add(Lane(directions = directions, isRecommended = isValid))
-                }
-
-                if (lanes.isNotEmpty()) {
-                    bestLaneInfo = LaneInfo(lanes = lanes, recommendedLaneIndex = recommendedIndex)
-                    bestIntersectionIdx = i
-                    break  // Letzte gefundene nehmen (von hinten gezählt)
-                }
-            }
-
-            if (bestLaneInfo != null) {
-                // Debug: Lane-Infos loggen mit Intersection-Index
-                val stepName = step.optString("name", "unnamed")
-                CrashLogger.log("RouteRepository: OSRM Lanes at '$stepName' (intersection $bestIntersectionIdx/${intersections.length()-1}): " +
-                    "${bestLaneInfo.lanes.size} lanes: ${bestLaneInfo.lanes.map { "${it.directions.joinToString("+")}${if(it.isRecommended) "*" else ""}" }}")
-            }
-
-            return bestLaneInfo
-        } catch (e: Exception) {
-            CrashLogger.logError("RouteRepository", "Failed to parse OSRM lanes", e)
-            return null
+    private fun normalizeOsrmManeuver(type: String, modifier: String?): Pair<String, String?> = when {
+        type == "fork" -> "fork" to when {
+            modifier?.contains("left") == true -> "left"
+            modifier?.contains("right") == true -> "right"
+            else -> modifier
         }
+        // "roundabout turn" = Mini-Kreisel, laut OSRM-Doku wie normales Abbiegen zu behandeln
+        type == "end of road" || type == "roundabout turn" -> "turn" to modifier
+        // "turn straight" = geradeaus über Kreuzung mit Namenswechsel — kein "Abbiegen" ansagen
+        type == "turn" && modifier == "straight" -> "continue" to modifier
+        // "continue" mit echter Richtung = abbiegen, um auf derselben Straße zu bleiben
+        type == "continue" && modifier != null && modifier != "straight" && !modifier.startsWith("slight") -> "turn" to modifier
+        else -> type to modifier
     }
+
+    private fun org.json.JSONArray.toLatLng() = LatLng(getDouble(1), getDouble(0))
 
     /**
      * Konvertiert OSRM Lane-Richtungen zu unseren internen Namen
      */
     private fun mapOsrmLaneDirection(osrmDirection: String): String {
-        return when (osrmDirection) {
+        // OSRM liefert laut Doku und real "slight right", "sharp left" (Leerzeichen) — die alten
+        // Schlüssel mit "_" griffen nie, NavigationPanel zeigte dafür das Geradeaus-Icon.
+        return when (osrmDirection.replace(' ', '_')) {
             "left" -> "left"
             "slight_left" -> "slightLeft"
             "sharp_left" -> "sharpLeft"
@@ -923,5 +1142,11 @@ class RouteRepository {
 
     companion object {
         private const val OSRM_BASE_URL = "https://router.project-osrm.org"
+        private const val OSM_MATCH_BUDGET_MS = 5_000L  // danach sofort HERE-Geometrie zeigen
+        private const val OSRM_BEARING_RANGE_DEG = 60     // Kurs ± so viel: Kurve/Kreuzung, GPS-Kursrauschen
+        // Rad/Fuß-Vorschau: Alternative ab 300 m abweichendem Stück (= kleinstes Segment, das divergingSegments kennt;
+        // die 1 km der Auto-Vorschau erreicht eine Stadtstrecke nie) und auch, wenn sie gleich am Start abzweigt.
+        private const val SLOW_MIN_DIVERGING_M = 300.0
+        private const val MODE_REQUEST_GAP_MS = 1_100L
     }
 }

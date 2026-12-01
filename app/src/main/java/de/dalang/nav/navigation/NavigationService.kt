@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
+import android.os.PowerManager
 import android.speech.tts.TextToSpeech
 import androidx.core.app.NotificationCompat
 import de.dalang.nav.MainActivity
@@ -14,6 +15,7 @@ import de.dalang.nav.R
 import de.dalang.nav.settings.SettingsRepository
 import de.dalang.nav.tts.PiperTts
 import de.dalang.nav.util.CrashLogger
+import de.dalang.nav.util.TripRecorder
 import kotlinx.coroutines.*
 import java.util.Locale
 
@@ -25,6 +27,9 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
     private var piperTts: PiperTts? = null
     private var isPiperReady = false
     private var piperInitStarted = false
+    @Volatile private var piperInitDone = false
+    // Ansagen während der ~2 s Piper-Init: warten statt Roboterstimme
+    private val pendingSpeech = mutableListOf<String>()
 
     // Android TTS (wird sofort verwendet, bis Piper bereit)
     private var androidTts: TextToSpeech? = null
@@ -65,6 +70,7 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
         val settings = SettingsRepository(this)
         if (!settings.piperTtsEnabled) {
             CrashLogger.log("NavigationService: Piper TTS disabled in settings, using Android TTS only")
+            piperInitDone = true  // sonst puffert speak() für immer
             return
         }
 
@@ -83,8 +89,33 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
                 }
             } catch (e: Exception) {
                 CrashLogger.logError("NavigationService", "Piper TTS lazy init failed", e)
+            } finally {
+                flushPendingSpeech()
             }
         }
+        // Hängt die Init, nach 6 s auf Android TTS ausweichen
+        serviceScope.launch {
+            kotlinx.coroutines.delay(6_000)
+            if (!piperInitDone) {
+                CrashLogger.log("NavigationService: Piper init >6s, flushing pending speech to Android TTS")
+                flushPendingSpeech()
+            }
+        }
+    }
+
+    private fun flushPendingSpeech() {
+        val texts = synchronized(pendingSpeech) {
+            piperInitDone = true
+            pendingSpeech.toList().also { pendingSpeech.clear() }
+        }
+        texts.forEach { speak(it, replay = true) }
+    }
+
+    /** true = Text gepuffert, weil Piper gerade initialisiert. */
+    private fun bufferWhilePiperInits(text: String): Boolean = synchronized(pendingSpeech) {
+        if (piperInitStarted && !piperInitDone && !isPiperReady) {
+            pendingSpeech.add(text); true
+        } else false
     }
 
     override fun onBind(intent: Intent?): IBinder {
@@ -96,8 +127,18 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
         CrashLogger.log("NavigationService onStartCommand: ${intent?.action}")
         try {
             when (intent?.action) {
-                ACTION_START -> startForegroundNavigation()
-                ACTION_STOP -> stopSelf()
+                ACTION_START -> {
+                    startForegroundNavigation(intent.getStringExtra(EXTRA_TITLE))
+                    holdWakeLock(intent.getBooleanExtra(EXTRA_WAKE_LOCK, false))
+                }
+                ACTION_STOP -> {
+                    holdWakeLock(false)
+                    // Der Dienst bleibt ans ViewModel gebunden und lebt nach stopSelf() weiter — samt Vordergrund-Status und
+                    // Benachrichtigung. Deshalb ausdrücklich wegnehmen; der nächste ACTION_START baut sie neu auf.
+                    foreground = false
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
                 null -> {
                     // Service wurde vom System neu gestartet - stoppen um Crash-Loop zu vermeiden
                     CrashLogger.log("NavigationService: Restarted by system with null intent, stopping")
@@ -130,7 +171,8 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
         }
     }
 
-    fun speak(text: String) {
+    fun speak(text: String, replay: Boolean = false) {
+        TripRecorder.event("speak", text, mapOf("mode" to "speak", "voice" to voiceEnabled, "replay" to replay))
         if (!voiceEnabled) return
 
         // Piper TTS lazy init beim ersten Sprachgebrauch starten
@@ -138,13 +180,17 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
             startPiperInitialization()
         }
 
+        if (bufferWhilePiperInits(text)) return
+
         try {
             if (isPiperReady && piperTts != null) {
                 // Piper TTS verwenden (hochwertige Stimme)
                 piperTts?.speak(text)
+                de.dalang.nav.util.TripRecorder.recordTtsEngine("piper")
             } else if (isAndroidTtsReady) {
                 // Android TTS verwenden (bis Piper bereit)
                 androidTts?.speak(text, TextToSpeech.QUEUE_ADD, null, text.hashCode().toString())
+                de.dalang.nav.util.TripRecorder.recordTtsEngine("android")
             }
         } catch (e: Exception) {
             CrashLogger.logError("NavigationService", "speak failed", e)
@@ -152,6 +198,7 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
     }
 
     fun speakNow(text: String) {
+        TripRecorder.event("speak", text, mapOf("mode" to "speakNow", "voice" to voiceEnabled, "replay" to false))
         if (!voiceEnabled) return
 
         // Piper TTS lazy init beim ersten Sprachgebrauch starten
@@ -159,39 +206,78 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
             startPiperInitialization()
         }
 
+        if (bufferWhilePiperInits(text)) return
+
         try {
             if (isPiperReady && piperTts != null) {
                 piperTts?.speakNow(text)
+                de.dalang.nav.util.TripRecorder.recordTtsEngine("piper")
             } else if (isAndroidTtsReady) {
                 androidTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, text.hashCode().toString())
+                de.dalang.nav.util.TripRecorder.recordTtsEngine("android")
             }
         } catch (e: Exception) {
             CrashLogger.logError("NavigationService", "speakNow failed", e)
         }
     }
 
-    private fun startForegroundNavigation() {
+    /**
+     * ÖPNV-Begleitung: CPU wach halten, solange sie läuft. Ohne das schläft das Gerät bei ausgeschaltetem Bildschirm
+     * ein, sobald keine GPS-Fixes mehr kommen (U-Bahn, Tunnel): der Vordergrund-Dienst hält nur den Prozess am Leben,
+     * nicht die CPU — der Sekundentakt (Ausstiegs-Ansage nach Fahrplan), die Live-Auffrischung und die Benachrichtigung
+     * blieben stehen. Ein Vordergrund-Dienst darf auch im Doze-Modus einen Wake-Lock halten und ins Netz.
+     * Auto/Rad/Fuß halten keinen (unverändert): dort kommt jede Sekunde ein Fix.
+     */
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    /** Zwischen ACTION_START und ACTION_STOP: nur dann darf [updateNotification] die Benachrichtigung anfassen. */
+    @Volatile private var foreground = false
+
+    private fun holdWakeLock(hold: Boolean) {
+        try {
+            if (hold) {
+                val lock = wakeLock ?: (getSystemService(POWER_SERVICE) as PowerManager)
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "dalang:transit").apply { setReferenceCounted(false) }.also { wakeLock = it }
+                lock.acquire(WAKE_LOCK_MAX_MS)  // Obergrenze, falls das Ende nie ankommt
+            } else wakeLock?.takeIf { it.isHeld }?.release()
+            CrashLogger.log("NavigationService: Wake-Lock ${if (wakeLock?.isHeld == true) "gehalten" else "frei"}")
+        } catch (e: Exception) {
+            CrashLogger.logError("NavigationService", "Wake-Lock fehlgeschlagen", e)
+        }
+    }
+
+    /** @param title erste Zeile der Benachrichtigung bis zum ersten [updateNotification] (ÖPNV: „ÖPNV-Begleitung“). */
+    private fun startForegroundNavigation(title: String? = null) {
         CrashLogger.log("startForegroundNavigation")
         try {
-            val notification = createNotification("Navigation aktiv", "")
+            val notification = createNotification(title ?: "Navigation aktiv", "")
             startForeground(NOTIFICATION_ID, notification)
+            foreground = true
+            // Piper schon bei Navigationsstart laden (Speicherprofil wie bei Lazy Init während
+            // der Navigation), damit die erste Ansage nicht mit der Android-Stimme kommt.
+            startPiperInitialization()
         } catch (e: Exception) {
             CrashLogger.logError("NavigationService", "startForeground failed", e)
         }
     }
 
-    fun updateNotification(instruction: String, distance: String) {
+    /** @return false = nicht angezeigt (Dienst noch nicht bzw. nicht mehr im Vordergrund) — wer mag, versucht es später wieder */
+    fun updateNotification(instruction: String, distance: String): Boolean {
+        // nach dem Ende nichts mehr anzeigen: notify() legte sonst eine Benachrichtigung an, die niemand mehr wegnimmt
+        if (!foreground) return false
         try {
             val notification = createNotification(instruction, distance)
             val manager = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager
             if (manager != null) {
                 manager.notify(NOTIFICATION_ID, notification)
+                return true
             } else {
                 CrashLogger.logError("NavigationService", "NotificationManager is null")
             }
         } catch (e: Exception) {
             CrashLogger.logError("NavigationService", "updateNotification failed", e)
         }
+        return false
     }
 
     private fun createNotification(title: String, content: String): Notification {
@@ -216,6 +302,7 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         CrashLogger.log("NavigationService onDestroy")
+        holdWakeLock(false)
 
         // Piper TTS beenden
         try {
@@ -241,6 +328,11 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
     companion object {
         const val ACTION_START = "de.dalang.nav.START_NAVIGATION"
         const val ACTION_STOP = "de.dalang.nav.STOP_NAVIGATION"
+        const val EXTRA_TITLE = "title"
+        /** ACTION_START: CPU wach halten bis ACTION_STOP (ÖPNV-Begleitung). */
+        const val EXTRA_WAKE_LOCK = "wakeLock"
+        /** Länger dauert keine Begleitung; danach gibt das System den Wake-Lock von selbst frei. */
+        const val WAKE_LOCK_MAX_MS = 6 * 60 * 60 * 1000L
         const val NOTIFICATION_ID = 1
         const val NAVIGATION_CHANNEL_ID = "dalang_navigation"
     }

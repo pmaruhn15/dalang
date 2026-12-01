@@ -3,6 +3,9 @@ package de.dalang.nav.settings
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import de.dalang.nav.navigation.BikeProfile
+import de.dalang.nav.navigation.VALHALLA_BASE_URL
+import de.dalang.nav.navigation.normalizeValhallaBaseUrl
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -58,9 +61,30 @@ class SettingsRepository(context: Context) {
         Context.MODE_PRIVATE
     )
 
+    /**
+     * Geheimnisse (API-Keys, Zugangsdaten, Adressen mit Token: [SECRET_KEYS]) in einer eigenen Datei, die vom
+     * Cloud-Backup und von der Geräte-Übertragung ausgenommen ist (res/xml/data_extraction_rules.xml,
+     * full_backup_content.xml). Alles andere bleibt in [prefs] und wird gesichert.
+     */
+    private val secrets: SharedPreferences = context.getSharedPreferences(SECRETS_NAME, Context.MODE_PRIVATE)
+
+    /**
+     * Die Benachrichtigungs-Berechtigung (Android 13+) wurde auf diesem Gerät schon angefragt: kein zweites Mal von selbst
+     * (MainActivity, [de.dalang.nav.navigation.askNotificationPermission]). Liegt bei den Geheimnissen, weil die Datei
+     * gerätelokal ist: die Berechtigung wandert nicht mit dem Backup aufs neue Gerät, also darf es die Merkhilfe auch nicht.
+     */
+    var notificationPermissionAsked: Boolean
+        get() = secrets.getBoolean("notification_permission_asked", false)
+        set(value) = secrets.edit { putBoolean("notification_permission_asked", value) }
+
+    init {
+        // Update von einer Version, die alles in einer Datei hatte: vorhandene Werte (HERE-Key!) umziehen
+        migrateSecrets(prefs, secrets)
+    }
+
     var hereApiKey: String
-        get() = prefs.getString(KEY_HERE_API_KEY, "") ?: ""
-        set(value) = prefs.edit { putString(KEY_HERE_API_KEY, value) }
+        get() = secrets.getString(KEY_HERE_API_KEY, "") ?: ""
+        set(value) = secrets.edit { putString(KEY_HERE_API_KEY, value) }
 
     // Toggle ob HERE API genutzt werden soll (unabhängig vom Key)
     var hereApiEnabled: Boolean
@@ -72,9 +96,93 @@ class SettingsRepository(context: Context) {
         set(value) = prefs.edit { putBoolean(KEY_VOICE_ENABLED, value) }
 
     // Piper TTS (hochwertige Offline-Stimme) aktivieren/deaktivieren
+    /** Override fuer den Debug-Upload-Link (leer = BuildConfig-Default). */
+    var debugUploadUrl: String
+        get() = secrets.getString("debug_upload_url", "") ?: ""
+        set(value) = secrets.edit { putString("debug_upload_url", value.trim()) }
+
+    var testerName: String
+        get() = prefs.getString("tester_name", null)?.takeIf { it.isNotBlank() } ?: android.os.Build.MODEL
+        set(value) = prefs.edit { putString("tester_name", value.trim()) }
+
+    var bikeProfile: BikeProfile
+        get() = BikeProfile.restore(prefs.getString("bike_profile", null))
+        set(value) = prefs.edit { putString("bike_profile", value.name) }
+
+    /**
+     * Routing-Server (Valhalla) für Rad und Fuß, geprüft und ohne Pfad ([normalizeValhallaBaseUrl]); Standard FOSSGIS.
+     * Ungültiges oder null setzt auf den Standard zurück. Kann Zugangsdaten enthalten: nie loggen (nur urlHost).
+     */
+    var valhallaBaseUrl: String
+        get() = normalizeValhallaBaseUrl(secrets.getString("valhalla_base_url", null)) ?: VALHALLA_BASE_URL
+        set(value) = secrets.edit {
+            val url = normalizeValhallaBaseUrl(value)?.takeIf { it != VALHALLA_BASE_URL }
+            if (url == null) remove("valhalla_base_url") else putString("valhalla_base_url", url)
+        }
+
+    /**
+     * ÖPNV: Echtzeit-Overlay (Ausfälle, Verspätungen, Gleise) aus zusätzlichen Quellen (transit/RealtimeOverlay).
+     * Hauptschalter; aus = nur Transitous. Darunter je Anbieter ein Schalter bzw. bei der DB die Zugangsdaten.
+     */
+    var transitRealtimeEnabled: Boolean
+        get() = prefs.getBoolean("transit_realtime_enabled", true)
+        set(value) = prefs.edit { putBoolean("transit_realtime_enabled", value) }
+
+    /** MVG (München), inoffizielle Schnittstelle der Web-Auskunft. */
+    var transitRealtimeMvg: Boolean
+        get() = prefs.getBoolean("transit_realtime_mvg", true)
+        set(value) = prefs.edit { putBoolean("transit_realtime_mvg", value) }
+
+    /** VAG (Nürnberg/Fürth), offene PULS-API. */
+    var transitRealtimeVag: Boolean
+        get() = prefs.getBoolean("transit_realtime_vag", true)
+        set(value) = prefs.edit { putBoolean("transit_realtime_vag", value) }
+
+    /**
+     * Zugangsdaten des Nutzers für den DB API Marketplace (Baustein OpenBoards); leer = Anbieter DB inaktiv, keine
+     * Anfrage an die DB. Nur hier gespeichert ([secrets], nicht im Backup) — nie loggen, nie in Debug-Report oder
+     * Fahrtenschreiber schreiben.
+     */
+    var dbClientId: String
+        get() = secrets.getString("db_client_id", "") ?: ""
+        set(value) = secrets.edit { putString("db_client_id", value.trim()) }
+
+    var dbApiKey: String
+        get() = secrets.getString("db_api_key", "") ?: ""
+        set(value) = secrets.edit { putString("db_api_key", value.trim()) }
+
+    /** Fahrtenschreiber: Fahrten aufzeichnen und (im WLAN) hochladen. Aus = keine Aufzeichnung. */
+    var tripUploadEnabled: Boolean
+        get() = prefs.getBoolean("trip_upload_enabled", true)
+        set(value) = prefs.edit { putBoolean("trip_upload_enabled", value) }
+
+    // Auto-Update-Check: letzter erfolgreicher Check, "Später"-Zeitpunkt + Version
+    var lastUpdateCheckMs: Long
+        get() = prefs.getLong("update_last_check_ms", 0L)
+        set(value) = prefs.edit { putLong("update_last_check_ms", value) }
+
+    var updateLaterVersionCode: Int
+        get() = prefs.getInt("update_later_version_code", 0)
+        set(value) = prefs.edit { putInt("update_later_version_code", value) }
+
+    var updateLaterAtMs: Long
+        get() = prefs.getLong("update_later_at_ms", 0L)
+        set(value) = prefs.edit { putLong("update_later_at_ms", value) }
+
     var piperTtsEnabled: Boolean
         get() = prefs.getBoolean(KEY_PIPER_TTS_ENABLED, true)
-        set(value) = prefs.edit { putBoolean(KEY_PIPER_TTS_ENABLED, value) }
+        // Nutzerwahl im Drawer hebt eine Auto-Deaktivierung (PiperCrashGuard) auf
+        set(value) = prefs.edit { putBoolean(KEY_PIPER_TTS_ENABLED, value); remove(KEY_PIPER_AUTO_DISABLED_VERSION) }
+
+    /** versionCode, deren native Piper-Init gerade läuft (-1 = keine). commit = synchron, überlebt nativen Absturz. */
+    var piperInitInProgressVersion: Int
+        get() = prefs.getInt(KEY_PIPER_INIT_IN_PROGRESS, -1)
+        set(value) = prefs.edit(commit = true) { putInt(KEY_PIPER_INIT_IN_PROGRESS, value) }
+
+    /** versionCode, in der Piper nach Absturz automatisch deaktiviert wurde (-1 = nie). */
+    var piperAutoDisabledVersion: Int
+        get() = prefs.getInt(KEY_PIPER_AUTO_DISABLED_VERSION, -1)
+        set(value) = prefs.edit(commit = true) { putInt(KEY_PIPER_AUTO_DISABLED_VERSION, value) }
 
     // Kraftstofftyp für Preisanzeige (Diesel oder Super)
     var preferredFuelType: FuelType
@@ -112,8 +220,8 @@ class SettingsRepository(context: Context) {
 
     // MapTiler API Key für Karten-Tiles
     var mapTilerApiKey: String
-        get() = prefs.getString(KEY_MAPTILER_API_KEY, "") ?: ""
-        set(value) = prefs.edit { putString(KEY_MAPTILER_API_KEY, value) }
+        get() = secrets.getString(KEY_MAPTILER_API_KEY, "") ?: ""
+        set(value) = secrets.edit { putString(KEY_MAPTILER_API_KEY, value) }
 
     fun hasMapTilerApiKey(): Boolean = mapTilerApiKey.isNotBlank()
 
@@ -348,10 +456,30 @@ class SettingsRepository(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "dalang_settings"
+        /** Dateiname ohne „.xml“; derselbe Name steht in res/xml/data_extraction_rules.xml und full_backup_content.xml. */
+        const val SECRETS_NAME = "dalang_secrets"
+        /** Alles, was nicht ins Backup darf: HERE- und MapTiler-Key, DB-Zugangsdaten, Server-/Upload-Adressen (können Token tragen). */
+        internal val SECRET_KEYS get() = listOf(KEY_HERE_API_KEY, KEY_MAPTILER_API_KEY, "db_client_id", "db_api_key", "valhalla_base_url", "debug_upload_url")
+
+        /**
+         * Zieht die Geheimnisse aus der allgemeinen Datei [from] in [to] um: erst dort festschreiben (commit), dann in
+         * [from] löschen — bricht die App dazwischen ab, wiederholt der nächste Start den Umzug. Ein Wert, der in [to]
+         * schon steht, gewinnt (er ist neuer).
+         */
+        internal fun migrateSecrets(from: SharedPreferences, to: SharedPreferences) {
+            val found = SECRET_KEYS.filter { from.contains(it) }
+            if (found.isEmpty()) return
+            val copy = to.edit()
+            for (k in found) if (!to.contains(k)) from.getString(k, null)?.let { copy.putString(k, it) }
+            if (!copy.commit()) return
+            from.edit().also { e -> found.forEach { e.remove(it) } }.apply()
+        }
         private const val KEY_HERE_API_KEY = "here_api_key"
         private const val KEY_HERE_API_ENABLED = "here_api_enabled"
         private const val KEY_VOICE_ENABLED = "voice_enabled"
         private const val KEY_PIPER_TTS_ENABLED = "piper_tts_enabled"
+        private const val KEY_PIPER_INIT_IN_PROGRESS = "piper_init_in_progress"
+        private const val KEY_PIPER_AUTO_DISABLED_VERSION = "piper_auto_disabled_version"
         private const val KEY_FUEL_TYPE = "preferred_fuel_type"
         private const val KEY_VEHICLE_RANGE_KM = "vehicle_range_km"
         private const val KEY_THEME_MODE = "theme_mode"
