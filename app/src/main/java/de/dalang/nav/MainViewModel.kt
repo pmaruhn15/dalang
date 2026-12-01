@@ -53,11 +53,6 @@ import java.time.Instant
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
-    private companion object {
-        /** Modus der App-Sitzung (Prozess): überlebt das Schließen der Activity, nicht den Kaltstart. */
-        var sessionTravelMode = TravelMode.CAR
-    }
-
     // Coroutine Exception Handler für alle Coroutines
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         CrashLogger.logError("MainViewModel", "Coroutine exception", throwable)
@@ -169,11 +164,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var brightnessJob: Job? = null
 
-    private val _travelMode = MutableStateFlow(sessionTravelMode)
+    // Das zuletzt gewählte Verkehrsmittel gilt auch nach einem Neustart der App: wer meist mit einem anderen als dem Auto
+    // unterwegs ist, löste sonst bei jeder Zielwahl erst eine Auto-Route aus
+    private val _travelMode = MutableStateFlow(TravelMode.selectable.firstOrNull { it.name == settingsRepo.lastTravelMode } ?: TravelMode.CAR)
     /**
-     * Verkehrsmittel der Routenauswahl; während der Navigation fest ([setTravelMode]). Gilt für die App-Sitzung: nach
-     * einem Kaltstart immer Auto — ein vergessener Fuß-/Rad-Modus führte sonst die nächste Autofahrt ohne HERE, Spuren
-     * und Tunnel-Schätzung (Sicherheitsnetz dazu: [ImplausibleSpeedWatch]).
+     * Verkehrsmittel der Routenauswahl; während der Navigation fest ([setTravelMode]). Das zuletzt gewählte bleibt über
+     * einen Neustart hinweg. Ein vergessener Fuß-/Rad-Modus führte die nächste Autofahrt ohne HERE, Spuren und
+     * Tunnel-Schätzung — dagegen steht [ImplausibleSpeedWatch].
      */
     val travelMode: StateFlow<TravelMode> = _travelMode.asStateFlow()
     private val isCar get() = _travelMode.value == TravelMode.CAR
@@ -636,7 +633,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (action == ModeSwitch.IGNORE) return
         CrashLogger.log("MainViewModel: Modus ${_travelMode.value} -> $mode ($action)")
         _travelMode.value = mode
-        sessionTravelMode = mode
+        settingsRepo.lastTravelMode = mode.name
         if (action == ModeSwitch.RECALCULATE) recalculateForTarget()
     }
 

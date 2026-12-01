@@ -64,6 +64,9 @@ class DaLangApp : Application() {
             val lastExit = if (Build.VERSION.SDK_INT >= 30) getSystemService(android.app.ActivityManager::class.java)
                 .getHistoricalProcessExitReasons(packageName, 0, 5).firstOrNull { it.processName == packageName } else null  // nicht der :crash-Prozess
             lastExit?.let { CrashLogger.log("PiperCrashGuard: last exit reason=${it.reason} status=${it.status} desc=${it.description}") }
+            // Starb der vorige Prozess während die Sprachbibliothek startete, steht ihr Grund nur im Systemprotokoll:
+            // die eigenen Zeilen daraus ins App-Log holen, solange der Puffer sie noch hat
+            if (de.dalang.nav.settings.SettingsRepository(this).piperInitInProgressVersion >= 0) logNativeSpeechErrors()
             if (de.dalang.nav.tts.PiperCrashGuard.checkOnStartup(de.dalang.nav.settings.SettingsRepository(this), BuildConfig.VERSION_CODE, lastExit?.reason)) {
                 android.widget.Toast.makeText(this, "Piper-Stimme auf diesem Gerät deaktiviert (Absturz) – Android-Stimme aktiv", android.widget.Toast.LENGTH_LONG).show()
             }
@@ -73,6 +76,18 @@ class DaLangApp : Application() {
 
         // Piper TTS wird NICHT beim App-Start initialisiert
         // Stattdessen: Lazy-Init beim ersten Sprachgebrauch in NavigationService
+    }
+
+    private fun logNativeSpeechErrors() = try {
+        val process = ProcessBuilder("logcat", "-d", "-t", "400", "-v", "brief").redirectErrorStream(true).start()
+        val lines = process.inputStream.bufferedReader().useLines { all ->
+            all.filter { l -> NATIVE_SPEECH_TAGS.any { l.contains(it, ignoreCase = true) } }.toList().takeLast(40)
+        }
+        process.destroy()
+        CrashLogger.log("PiperCrashGuard: Systemprotokoll zur Sprachbibliothek (${lines.size} Zeilen)")
+        lines.forEach { CrashLogger.log("  $it") }
+    } catch (e: Exception) {
+        CrashLogger.logError("DaLangApp", "Systemprotokoll nicht lesbar", e)
     }
 
     private fun setupCrashHandler() {
@@ -128,6 +143,8 @@ class DaLangApp : Application() {
     }
 
     companion object {
+        /** Kennungen, unter denen die Sprachbibliothek und der Lader des Systems ins Systemprotokoll schreiben. */
+        private val NATIVE_SPEECH_TAGS = listOf("sherpa", "onnx", "espeak", "linker", "libc", "DEBUG")
         const val NAVIGATION_CHANNEL_ID = "dalang_navigation"
     }
 }

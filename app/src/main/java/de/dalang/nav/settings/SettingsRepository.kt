@@ -95,6 +95,11 @@ class SettingsRepository(context: Context) {
         get() = prefs.getBoolean(KEY_VOICE_ENABLED, true)
         set(value) = prefs.edit { putBoolean(KEY_VOICE_ENABLED, value) }
 
+    /** Zuletzt gewähltes Verkehrsmittel (Name von TravelMode), null = noch keins gewählt. */
+    var lastTravelMode: String?
+        get() = prefs.getString(KEY_LAST_TRAVEL_MODE, null)
+        set(value) = prefs.edit { putString(KEY_LAST_TRAVEL_MODE, value) }
+
     // Piper TTS (hochwertige Offline-Stimme) aktivieren/deaktivieren
     /** Override fuer den Debug-Upload-Link (leer = BuildConfig-Default). */
     var debugUploadUrl: String
@@ -477,6 +482,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_HERE_API_KEY = "here_api_key"
         private const val KEY_HERE_API_ENABLED = "here_api_enabled"
         private const val KEY_VOICE_ENABLED = "voice_enabled"
+        private const val KEY_LAST_TRAVEL_MODE = "last_travel_mode"
         private const val KEY_PIPER_TTS_ENABLED = "piper_tts_enabled"
         private const val KEY_PIPER_INIT_IN_PROGRESS = "piper_init_in_progress"
         private const val KEY_PIPER_AUTO_DISABLED_VERSION = "piper_auto_disabled_version"
