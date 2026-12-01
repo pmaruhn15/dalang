@@ -12,8 +12,11 @@ object PiperCrashGuard {
 
     enum class Action { NONE, DISABLE, RETRY, IGNORE }
 
-    /** ApplicationExitInfo.REASON_CRASH / REASON_CRASH_NATIVE (API 30+). */
-    private val CRASH_REASONS = setOf(4, 5)
+    /**
+     * ApplicationExitInfo.REASON_EXIT_SELF / REASON_CRASH / REASON_CRASH_NATIVE (API 30+). Die App beendet sich nie
+     * selbst: endet der Prozess während der nativen Init „von selbst“, hat die Bibliothek ihn beendet.
+     */
+    private val CRASH_REASONS = setOf(1, 4, 5)
 
     /**
      * Reine Entscheidung; -1 = nicht gesetzt. [lastExitReason] = ApplicationExitInfo.reason des vorigen

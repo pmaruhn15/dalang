@@ -34,6 +34,31 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
     // Android TTS (wird sofort verwendet, bis Piper bereit)
     private var androidTts: TextToSpeech? = null
     private var isAndroidTtsReady = false
+    // Die Engine meldet sich erst kurz nach dem Start des Dienstes: Ansagen bis dahin warten ([pendingSpeech])
+    @Volatile private var androidTtsInitDone = false
+    private var androidTtsSpoke = false
+    // Andere Wiedergabe (Musik, Hörbuch) wird für die Dauer der Ansagen leiser bzw. pausiert — wie bei der Piper-Stimme
+    private val speechAttributes = android.media.AudioAttributes.Builder()
+        .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private val duckOthers = android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        .setAudioAttributes(speechAttributes)
+        .build()
+
+    /**
+     * Nach jeder beendeten Ansage: die andere Wiedergabe wieder freigeben, sobald nichts mehr gesprochen wird oder
+     * wartet. Meldet die Engine das Ende, bevor ihre Warteschlange leer ist, entscheidet die Nachprüfung kurz danach —
+     * eine noch laufende Ansage meldet ihr eigenes Ende.
+     */
+    private fun androidUtteranceEnded() {
+        serviceScope.launch {
+            if (androidTts?.isSpeaking == true) kotlinx.coroutines.delay(2_000)
+            if (androidTts?.isSpeaking != true) {
+                (getSystemService(AUDIO_SERVICE) as android.media.AudioManager).abandonAudioFocusRequest(duckOthers)
+            }
+        }
+    }
 
     var voiceEnabled = true
 
@@ -161,14 +186,57 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
 
                 androidTts?.setSpeechRate(1.0f)
                 androidTts?.setPitch(1.0f)
+                // Die Engine spricht in ihrem eigenen Prozess: ohne Rückmeldung bliebe ein Fehler dort unsichtbar
+                androidTts?.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        if (!androidTtsSpoke) { androidTtsSpoke = true; CrashLogger.log("Android TTS: erste Ansage läuft") }
+                    }
+                    override fun onDone(utteranceId: String?) = androidUtteranceEnded()
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) = androidUtteranceEnded()
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        CrashLogger.logError("NavigationService", "Android TTS: Ansage fehlgeschlagen")
+                        androidUtteranceEnded()
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        CrashLogger.logError("NavigationService", "Android TTS: Ansage fehlgeschlagen (Fehler $errorCode)")
+                        androidUtteranceEnded()
+                    }
+                })
+                androidTts?.setAudioAttributes(speechAttributes)
 
-                CrashLogger.log("Android TTS ready: $isAndroidTtsReady")
+                CrashLogger.log("Android TTS ready: $isAndroidTtsReady (Engine ${androidTts?.defaultEngine}, Sprache $result, " +
+                    "Stimme ${try { androidTts?.voice?.name } catch (e: Exception) { null }})")
             } else {
                 CrashLogger.logError("NavigationService", "Android TTS init failed with status: $status")
             }
         } catch (e: Exception) {
             CrashLogger.logError("NavigationService", "Android TTS configuration failed", e)
         }
+        androidTtsInitDone = true
+        // was vor der Rückmeldung der Engine angesagt werden sollte
+        val waiting = synchronized(pendingSpeech) { if (piperInitDone) pendingSpeech.toList().also { pendingSpeech.clear() } else emptyList() }
+        waiting.forEach { speak(it, replay = true) }
+    }
+
+    /** Ansage an die Android-Engine; false = sie ist noch nicht so weit (Text wartet) oder gar nicht nutzbar. */
+    private fun speakAndroid(text: String, queueMode: Int): Boolean {
+        if (!androidTtsInitDone && androidTts != null) {
+            synchronized(pendingSpeech) { pendingSpeech.add(text) }
+            return false
+        }
+        if (!isAndroidTtsReady) {
+            CrashLogger.logError("NavigationService", "Keine Sprach-Engine bereit, Ansage entfällt")
+            return false
+        }
+        val audio = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
+        audio.requestAudioFocus(duckOthers)
+        val r = androidTts?.speak(text, queueMode, null, text.hashCode().toString())
+        if (r != TextToSpeech.SUCCESS) {
+            CrashLogger.logError("NavigationService", "Android TTS nimmt die Ansage nicht an (Ergebnis $r)")
+            androidUtteranceEnded()
+        }
+        return r == TextToSpeech.SUCCESS
     }
 
     fun speak(text: String, replay: Boolean = false) {
@@ -187,9 +255,8 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
                 // Piper TTS verwenden (hochwertige Stimme)
                 piperTts?.speak(text)
                 de.dalang.nav.util.TripRecorder.recordTtsEngine("piper")
-            } else if (isAndroidTtsReady) {
+            } else if (speakAndroid(text, TextToSpeech.QUEUE_ADD)) {
                 // Android TTS verwenden (bis Piper bereit)
-                androidTts?.speak(text, TextToSpeech.QUEUE_ADD, null, text.hashCode().toString())
                 de.dalang.nav.util.TripRecorder.recordTtsEngine("android")
             }
         } catch (e: Exception) {
@@ -212,8 +279,7 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
             if (isPiperReady && piperTts != null) {
                 piperTts?.speakNow(text)
                 de.dalang.nav.util.TripRecorder.recordTtsEngine("piper")
-            } else if (isAndroidTtsReady) {
-                androidTts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, text.hashCode().toString())
+            } else if (speakAndroid(text, TextToSpeech.QUEUE_FLUSH)) {
                 de.dalang.nav.util.TripRecorder.recordTtsEngine("android")
             }
         } catch (e: Exception) {
