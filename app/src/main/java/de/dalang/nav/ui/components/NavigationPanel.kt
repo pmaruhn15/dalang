@@ -291,6 +291,8 @@ private fun ActiveNavigationContent(
                     color = MaterialTheme.colorScheme.onSurface
                 )
 
+                // Mindestabstand zur rechten Spalte, der Rest des Platzes dehnt sich
+                Spacer(modifier = Modifier.width(12.dp))
                 Spacer(modifier = Modifier.weight(1f))
             }
 
@@ -317,11 +319,16 @@ private fun ActiveNavigationContent(
                         Icon(travelMode.icon, contentDescription = travelMode.label, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                     }
+                    // Eine Zeile, auch bei langer Strecke: knappe Zeitangabe, und bei vielen Zeichen kleinere Schrift —
+                    // umbrochen schob sich der Text unter die Entfernung zum Manöver
+                    val rest = "${state.totalDistanceRemaining.formatDistance()} • ${RouteAlternatives.durationLabel(state.totalTimeRemaining)}"
                     Text(
-                        text = "${state.totalDistanceRemaining.formatDistance()} • ${state.totalTimeRemaining.formatDuration()}",
-                        fontSize = 22.sp,
+                        text = rest,
+                        fontSize = if (rest.length > 15) 18.sp else 22.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
             }
