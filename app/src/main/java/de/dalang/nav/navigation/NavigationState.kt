@@ -180,6 +180,18 @@ fun announceDistancesM(roadStep: RouteStep?): List<Int> = when {
 }
 
 /**
+ * Ab welcher Entfernung die Spuren des nächsten Manövers [next] gezeigt werden: mit der ersten Voransage der Straße,
+ * auf der man fährt ([current]). Auf einer Auf- oder Abfahrt und vor einer solchen aber mindestens [LANES_AT_RAMP_M]
+ * vorher: auf der Rampe gälte sonst die kurze Stadt-Schwelle, und die Spurwahl käme erst hinter der Verzweigung.
+ */
+fun lanesShownFromM(current: RouteStep?, next: RouteStep?): Int {
+    val first = announceDistancesM(current).first()
+    return if (current?.maneuver?.type in RAMP_TYPES || next?.maneuver?.type in RAMP_TYPES) maxOf(first, LANES_AT_RAMP_M) else first
+}
+const val LANES_AT_RAMP_M = 1000
+private val RAMP_TYPES = setOf("on ramp", "off ramp")
+
+/**
  * Voransage-Schwellen für Manöver [r] von [steps]. Vor dem Ziel keine unter [ARRIVE_ANNOUNCE_MIN_M]: dort kommt gleich
  * "Ziel erreicht" (Ankunft ab < 100 m Restroute) — sonst käme die Voransage unmittelbar vor "Ziel erreicht".
  */

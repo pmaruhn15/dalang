@@ -232,7 +232,7 @@ private fun ActiveNavigationContent(
         }
         // Spuren zusammen mit der ersten Voransage (nach Straßentyp), nicht schon weit vor dem Manöver.
         val hasLanes = travelMode == TravelMode.CAR && notice == null && displayStep?.laneInfo != null && displayStep.laneInfo.lanes.isNotEmpty() &&
-            distanceToDisplay <= announceDistancesM(state.currentStep).first()
+            distanceToDisplay <= lanesShownFromM(state.currentStep, displayStep)
 
         // Bei Lane-Info: eigene Zeile mit voller Breite, damit auch 4–6 Spuren reinpassen.
         if (hasLanes) {
