@@ -316,6 +316,8 @@ class RouteRepository(
         val hereCum = OsmRouteMatcher.cumulative(here.geometry)
         val actionsAlong = here.steps.map { hereCum[OsmRouteMatcher.nearestIndex(here.geometry, it.maneuver.location)] }
         var vias = emptyList<OsmRouteMatcher.Via>()
+        // Stellen der HERE-Strecke, an denen OSRM keine Straße fand: dort bleibt OSM bei seinem eigenen Weg
+        val toleratedAlong = mutableListOf<Double>()
         var plainBody: String? = null
         val startMs = System.currentTimeMillis()
         for (attempt in 0 until OsmRouteMatcher.MAX_REQUESTS) {
@@ -334,6 +336,13 @@ class RouteRepository(
             }
             // "" = OSRM nicht erreichbar: Fallback holt keine Spuren nochmal (wieder bis 4 s)
             if (attempt == 0) plainBody = body ?: ""
+            val noRoadAt = body?.let { OsmRouteMatcher.noSegmentIndex(it) }
+            if (noRoadAt != null && noRoadAt in 1..vias.size) {
+                toleratedAlong += vias[noRoadAt - 1].along
+                vias = vias.filter { v -> toleratedAlong.none { kotlin.math.abs(it - v.along) <= OsmRouteMatcher.TOLERATED_AROUND_M } }
+                CrashLogger.log("RouteRepository: OSM-Anpassung: Via $noRoadAt ohne passende Straße, Abschnitt hingenommen (${vias.size} Vias bleiben)")
+                continue
+            }
             val osm = body?.let { parseOsrmRoute(it) }
             if (osm == null || osm.geometry.size < 2) {
                 CrashLogger.log("RouteRepository: OSM-Anpassung gescheitert (Anfrage ${attempt + 1}, ${vias.size} Vias): ${body?.take(150)} → HERE-Geometrie")
@@ -341,9 +350,9 @@ class RouteRepository(
                 return null to plainBody
             }
             val dev = OsmRouteMatcher.deviations(here.geometry, osm.geometry)
-            val newVias = OsmRouteMatcher.viasForDeviations(here.geometry, dev, actionsAlong)
+            val newVias = OsmRouteMatcher.viasForDeviations(here.geometry, dev, actionsAlong, toleratedAlong)
             if (newVias.isEmpty()) {
-                val reason = OsmRouteMatcher.rejectReason(here, osm)
+                val reason = OsmRouteMatcher.rejectReason(here, osm, toleratedAlong)
                 if (reason != null) {
                     CrashLogger.log("RouteRepository: OSM-Anpassung verworfen ($reason, ${vias.size} Vias) → HERE-Geometrie")
                     return null to plainBody

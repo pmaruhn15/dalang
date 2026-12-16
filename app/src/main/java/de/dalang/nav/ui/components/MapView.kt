@@ -56,6 +56,8 @@ import org.maplibre.android.style.sources.GeoJsonSource
 
 // OpenFreeMap styles (kostenlos, kein API Key)
 private const val OPENFREEMAP_LIGHT = "https://tiles.openfreemap.org/styles/positron"
+/** Abstand zwischen Wiederholungen desselben Straßennamens entlang der Straße (Stil-Vorgabe: ein Viertel davon). */
+private const val ROAD_LABEL_SPACING_PX = 1000f
 // Custom dark style aus Assets (mit ausgeblendeten Einbahnstraßen-Pfeilen und Gehwegen)
 private const val CUSTOM_DARK_STYLE = "asset://map_style_dark.json"
 
@@ -500,6 +502,10 @@ fun MapViewComposable(
 
         try {
             map.getStyle { style ->
+                // Straßennamen und -nummern entlang der Linie seltener wiederholen: der Stil setzt sie so dicht, dass
+                // derselbe Name beim Fahren mehrfach im Bild steht
+                style.layers.filter { it.id.startsWith("highway-name") || it.id.startsWith("highway_name") }
+                    .forEach { it.setProperties(PropertyFactory.symbolSpacing(ROAD_LABEL_SPACING_PX)) }
                 val visibility = settingsRepository.getPoiVisibility()
 
                 // Restaurant Layer

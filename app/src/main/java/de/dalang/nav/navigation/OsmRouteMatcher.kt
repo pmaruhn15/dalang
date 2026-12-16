@@ -24,7 +24,14 @@ internal object OsmRouteMatcher {
     const val DEVIATION_M = 30.0          // HERE-Punkt weiter weg von OSM-Linie = andere Strecke
     const val MAX_OSM_DEVIATION_M = 75.0  // OSM-Punkt weiter weg von HERE = Schleife/Umweg
     const val MAX_VIAS = 100              // URL bleibt ~3 KB; Demo-Server: 414 ab ~8 KB (~400 Koord.)
-    const val MAX_REQUESTS = 3
+    const val MAX_REQUESTS = 4            // jedes Via ohne passende Straße kostet eine Anfrage mehr; mehr passen nicht ins Zeitbudget
+    /**
+     * Findet OSRM an einem Via keine Straße (die HERE-Strecke nutzt dort einen Weg, den OSM nicht für Autos führt), fällt
+     * das Via weg und der Abschnitt so weit um es herum gilt als hingenommen: dort nimmt OSM seinen eigenen Weg. Sonst
+     * verwürfe ein einzelner solcher Abschnitt die Anpassung der ganzen Strecke.
+     */
+    const val TOLERATED_AROUND_M = 2000.0
+    private const val TOLERATED_EXTRA_LENGTH_M = 500.0
     private const val VIA_SPACING_M = 2000.0
     private const val VIA_RADIUS_M = 30
     private const val BEARING_RANGE = 45
@@ -50,11 +57,17 @@ internal object OsmRouteMatcher {
         return url
     }
 
+    /** Index der Koordinate, an der OSRM keine Straße fand (Antwort `NoSegment`), sonst null. */
+    fun noSegmentIndex(body: String): Int? =
+        if ("NoSegment" in body) Regex("coordinate (\\d+)").find(body)?.groupValues?.get(1)?.toIntOrNull() else null
+
+    private fun tolerated(along: Double, toleratedAlong: List<Double>) = toleratedAlong.any { abs(it - along) <= TOLERATED_AROUND_M }
+
     /**
      * Neue Vias für alle Abschnitte, in denen [dev] (Abstand HERE-Punkt → OSM-Linie) über
      * [DEVIATION_M] liegt: einer pro angefangene 2 km, mindestens einer in der Mitte.
      */
-    fun viasForDeviations(here: List<LatLng>, dev: DoubleArray, actionsAlong: List<Double>): List<Via> {
+    fun viasForDeviations(here: List<LatLng>, dev: DoubleArray, actionsAlong: List<Double>, toleratedAlong: List<Double> = emptyList()): List<Via> {
         val cum = cumulative(here)
         val result = mutableListOf<Via>()
         var i = 0
@@ -68,7 +81,7 @@ internal object OsmRouteMatcher {
             for (k in 1..n) {
                 var d = s + (e - s) * k / (n + 1)
                 if (actionsAlong.any { abs(it - d) < ACTION_CLEARANCE_M }) d = min(e, d + 2 * ACTION_CLEARANCE_M)
-                result += pointAt(here, cum, d)
+                if (!tolerated(d, toleratedAlong)) result += pointAt(here, cum, d)
             }
             i = j + 1
         }
@@ -76,14 +89,19 @@ internal object OsmRouteMatcher {
     }
 
     /** Grund, warum die OSM-Route nicht zur HERE-Strecke passt — null = passt. */
-    fun rejectReason(here: Route, osm: Route): String? {
-        val osmDev = deviations(osm.geometry, here.geometry).maxOrNull() ?: 0.0
+    fun rejectReason(here: Route, osm: Route, toleratedAlong: List<Double> = emptyList()): String? {
+        val dev = deviations(osm.geometry, here.geometry)
+        val hereCum = if (toleratedAlong.isEmpty()) null else cumulative(here.geometry)
+        // in hingenommenen Abschnitten darf die OSM-Linie abweichen
+        val osmDev = dev.indices.filter { hereCum == null || !tolerated(hereCum[nearestIndex(here.geometry, osm.geometry[it])], toleratedAlong) }
+            .maxOfOrNull { dev[it] } ?: 0.0
         if (osmDev > MAX_OSM_DEVIATION_M) return "OSM-Linie bis ${osmDev.toInt()} m neben HERE"
         // Hin-und-zurück auf derselben Straße (falsch eingerastetes Via) sieht man nur an der Länge.
         // Passende Routen weichen in der Länge kaum ab. Wendemanöver selbst
         // sind kein Kriterium: HERE wendet z. B. ab Sackgassen-Start genauso.
         val diff = abs(osm.distance - here.distance)
-        if (diff > max(300.0, 0.015 * here.distance)) return "Länge OSM ${osm.distance.toInt()} m vs HERE ${here.distance.toInt()} m"
+        if (diff > max(300.0, 0.015 * here.distance) + TOLERATED_EXTRA_LENGTH_M * toleratedAlong.size)
+            return "Länge OSM ${osm.distance.toInt()} m vs HERE ${here.distance.toInt()} m"
         return null
     }
 
