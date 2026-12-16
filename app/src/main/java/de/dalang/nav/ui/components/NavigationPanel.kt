@@ -7,8 +7,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import android.content.res.Configuration
 import androidx.compose.foundation.rememberScrollState
@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -35,9 +36,13 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -45,7 +50,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import de.dalang.nav.R
@@ -74,6 +82,9 @@ fun NavigationPanel(
     onKeepRoute: () -> Unit = {},
     travelMode: TravelMode = TravelMode.CAR,
     onSelectMode: (TravelMode) -> Unit = {},
+    speedKmh: Int? = null,
+    progressByTime: Boolean = true,
+    onDriveBarSize: (IntSize) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Get navigation bar height for bottom padding
@@ -85,34 +96,34 @@ fun NavigationPanel(
         exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
         modifier = modifier
     ) {
-        Column(
+        if (state.isNavigating) DriveBar(
+            state = state,
+            onStop = onStopNavigation,
+            onMcDonaldsClick = onMcDonaldsClick,
+            onGasStationClick = onGasStationClick,
+            isMcDonaldsLoading = isMcDonaldsLoading,
+            travelMode = travelMode,
+            rerouteOffer = rerouteOffer,
+            onKeepRoute = onKeepRoute,
+            speedKmh = speedKmh,
+            progressByTime = progressByTime,
+            bottomInset = navigationBarHeight,
+            onBarSize = onDriveBarSize
+        ) else if (state.route != null) Column(
             modifier = Modifier
-                .routePanel(side = isLandscape() && !state.isNavigating, scroll = false)  // die Vorschau scrollt in sich
+                .routePanel(side = isLandscape(), scroll = false)  // die Vorschau scrollt in sich
                 .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 20.dp + navigationBarHeight)
         ) {
-            if (state.isNavigating) {
-                if (rerouteOffer != null) RerouteOfferCard(rerouteOffer, onKeepRoute)
-                // Aktive Navigation
-                ActiveNavigationContent(
-                    state = state,
-                    onStop = onStopNavigation,
-                    onMcDonaldsClick = onMcDonaldsClick,
-                    onGasStationClick = onGasStationClick,
-                    isMcDonaldsLoading = isMcDonaldsLoading,
-                    travelMode = travelMode
-                )
-            } else {
-                // Routenvorschau (swipe zum Abbrechen)
-                RoutePreviewContent(
-                    state = state,
-                    onStart = onStartNavigation,
-                    onCancel = onCancelRoute,
-                    selectedRouteIndex = selectedRouteIndex,
-                    onSelectRoute = onSelectRoute,
-                    travelMode = travelMode,
-                    onSelectMode = onSelectMode
-                )
-            }
+            // Routenvorschau (swipe zum Abbrechen)
+            RoutePreviewContent(
+                state = state,
+                onStart = onStartNavigation,
+                onCancel = onCancelRoute,
+                selectedRouteIndex = selectedRouteIndex,
+                onSelectRoute = onSelectRoute,
+                travelMode = travelMode,
+                onSelectMode = onSelectMode
+            )
         }
     }
 }
@@ -123,7 +134,7 @@ private fun isLandscape() = LocalConfiguration.current.orientation == Configurat
 /**
  * Wo Vorschau und Ladeanzeige sitzen. Hochformat: unten über die ganze Breite. Querformat: als schmale Spalte unten
  * links — über die volle Breite deckte die Vorschau (mit Umschalter noch höher) die Karte fast ganz zu, und der
- * Debug-Button rechts lag auf den Routenkarten. Das Fahr-Panel bleibt in beiden Lagen unten über die ganze Breite.
+ * Debug-Button rechts lag auf den Routenkarten. Die Fahrt-Anzeige ([DriveBar]) sitzt in beiden Lagen unten in der Mitte.
  */
 @Composable
 fun routePanelAlignment(isNavigating: Boolean): Alignment =
@@ -191,7 +202,7 @@ fun ModeSwitcher(selected: TravelMode, onSelect: (TravelMode) -> Unit, modifier:
 /**
  * Nächstes Manöver oben über der Karte: Pfeil und Entfernung, darunter die Schildzeile ([RouteStep.sign]) bzw. der
  * Straßenname, darunter die Spuren. Oben, weil der Blick beim Fahren dort zuerst hinfällt; die Ankunft bleibt unten
- * ([ActiveNavigationContent]). Querformat: schmale Karte oben links, die Höhe gehört dort der Karte.
+ * ([DriveBar]). Querformat: schmale Karte oben links, die Höhe gehört dort der Karte.
  */
 @Composable
 fun ManeuverBanner(state: NavigationState, travelMode: TravelMode, modifier: Modifier = Modifier) {
@@ -267,166 +278,191 @@ fun ManeuverBanner(state: NavigationState, travelMode: TravelMode, modifier: Mod
     }
 }
 
+/**
+ * Fahrt-Anzeige unten: eine schwebende Kapsel statt einer Leiste über die ganze Breite — die Karte reicht bis an den
+ * Rand. Tippen blendet die Aktionen einige Sekunden ein; links über der Kapsel steht das eigene Tempo ([speedKmh],
+ * null = keins zeigen). [onBarSize] meldet, was die Kapsel samt Abstand zum unteren Rand von der Karte verdeckt, dazu
+ * ein Umleitungsangebot darüber: Tempo und Aktionen stehen am Rand bzw. nur kurz und zählen dafür nicht.
+ */
 @Composable
-private fun ActiveNavigationContent(
+private fun DriveBar(
     state: NavigationState,
     onStop: () -> Unit,
     onMcDonaldsClick: () -> Unit,
     onGasStationClick: () -> Unit,
-    isMcDonaldsLoading: Boolean = false,
-    travelMode: TravelMode = TravelMode.CAR
+    isMcDonaldsLoading: Boolean,
+    travelMode: TravelMode,
+    rerouteOffer: RerouteOffer?,
+    onKeepRoute: () -> Unit,
+    speedKmh: Int?,
+    progressByTime: Boolean,
+    bottomInset: Dp,
+    onBarSize: (IntSize) -> Unit
 ) {
-    // Panel ausgeklappt State - standardmäßig eingeklappt
     var isExpanded by remember { mutableStateOf(false) }
-
-    // Auto-Hide nach 5 Sekunden
+    // Aktionen blenden sich von selbst wieder aus
     LaunchedEffect(isExpanded) {
         if (isExpanded) {
             delay(5000L)
             isExpanded = false
         }
     }
-
-    // Klickbarer Bereich für Expand/Collapse
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() }
+    val surface = MaterialTheme.colorScheme.surface
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+        AnimatedVisibility(visible = isExpanded, enter = expandVertically() + fadeIn(), exit = shrinkVertically() + fadeOut()) {
+            Row(
+                modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                isExpanded = !isExpanded
-            }
-    ) {
-        // Ankunftszeit links, Reststrecke und -zeit rechts; das Manöver steht oben ([ManeuverBanner])
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val etaFormat = remember { SimpleDateFormat("HH:mm", Locale.GERMANY) }
-            val etaString = remember(state.totalTimeRemaining) {
-                val eta = Calendar.getInstance().apply {
-                    add(Calendar.SECOND, state.totalTimeRemaining.toInt())
+                // Drive-in und Tankstelle als Zwischenziel: nur Auto
+                if (travelMode == TravelMode.CAR) {
+                    DriveAction("Drive-in", surface, onSurface, R.drawable.ic_mcdonalds, loading = isMcDonaldsLoading) {
+                        onMcDonaldsClick()
+                        isExpanded = false
+                    }
+                    DriveAction("Tanken", surface, onSurface, R.drawable.ic_gas_station) {
+                        onGasStationClick()
+                        isExpanded = false
+                    }
                 }
-                etaFormat.format(eta.time)
+                DriveAction("Beenden", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.onError, onClick = onStop)
             }
-            Text(
-                text = etaString,
-                fontSize = 32.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            // Mindestabstand, der Rest des Platzes dehnt sich
-            Spacer(modifier = Modifier.width(12.dp))
-            Spacer(modifier = Modifier.weight(1f))
-            // Rad/Fuß: Modus sichtbar (Auto bleibt wie bisher ohne Symbol)
-            if (travelMode != TravelMode.CAR) {
-                Icon(travelMode.icon, contentDescription = travelMode.label, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-            }
-            Text(
-                text = "${state.totalDistanceRemaining.formatDistance()} • ${RouteAlternatives.durationLabel(state.totalTimeRemaining)}",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                softWrap = false
-            )
         }
-
-        // Ausklappbarer Bereich mit Buttons
-        AnimatedVisibility(
-            visible = isExpanded,
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut()
+        // solange ein Umleitungsangebot läuft, kein Tempo: das Angebot braucht die Höhe
+        if (speedKmh != null && rerouteOffer == null) Column(
+            modifier = Modifier
+                .align(Alignment.Start)
+                .padding(start = 12.dp, bottom = 10.dp)
+                .shadow(6.dp, CircleShape).clip(CircleShape).background(surface)
+                .size(66.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Column {
-                Spacer(modifier = Modifier.height(16.dp))
-
-                // POI-Buttons Zeile (Tankstelle/Drive-in als Zwischenziel: nur Auto)
-                if (travelMode == TravelMode.CAR) Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    val buttonBg = MaterialTheme.colorScheme.onSurface
-                    val buttonFg = MaterialTheme.colorScheme.surface
-
-                    // McDonald's Button
-                    Button(
-                        onClick = {
-                            onMcDonaldsClick()
-                            isExpanded = false
-                        },
-                        enabled = !isMcDonaldsLoading,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = buttonBg,
-                            contentColor = buttonFg
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        if (isMcDonaldsLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(20.dp),
-                                color = buttonFg,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Image(
-                                painter = painterResource(id = R.drawable.ic_mcdonalds),
-                                contentDescription = "McDonald's",
-                                modifier = Modifier.size(24.dp),
-                                colorFilter = ColorFilter.tint(buttonFg)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("McDonald's")
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(12.dp))
-
-                    // Tankstelle Button
-                    Button(
-                        onClick = {
-                            onGasStationClick()
-                            isExpanded = false
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = buttonBg,
-                            contentColor = buttonFg
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Image(
-                            painter = painterResource(id = R.drawable.ic_gas_station),
-                            contentDescription = "Tankstelle",
-                            modifier = Modifier.size(24.dp),
-                            colorFilter = ColorFilter.tint(buttonFg)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Tankstelle")
-                    }
-                }
-
-                if (travelMode == TravelMode.CAR) Spacer(modifier = Modifier.height(12.dp))
-
-                // Stop-Button
-                Button(
-                    onClick = onStop,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = "Navigation beenden",
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    )
-                }
+            Text("$speedKmh", fontSize = 25.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold, color = onSurface)
+            Text("km/h", fontSize = 11.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Column(
+            modifier = Modifier.onSizeChanged(onBarSize).padding(start = 8.dp, end = 8.dp, bottom = bottomInset + 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (rerouteOffer != null) {
+                val shape = RoundedCornerShape(20.dp)
+                Box(
+                    modifier = Modifier
+                        .padding(bottom = 10.dp)
+                        .shadow(8.dp, shape).clip(shape).background(surface)
+                        .pointerInput(Unit) {}  // Berührungen gehören dem Angebot, nicht der Karte darunter
+                        .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
+                ) { RerouteOfferCard(rerouteOffer, onKeepRoute) }
             }
+            TripPill(state, travelMode, progressByTime, onClick = { isExpanded = !isExpanded })
+        }
+    }
+}
+
+/** Aktion über der Kapsel: Symbol und ein Wort, alle gleich breit. */
+@Composable
+private fun RowScope.DriveAction(
+    label: String, container: Color, content: Color, iconRes: Int? = null, loading: Boolean = false, onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        enabled = !loading,
+        colors = ButtonDefaults.buttonColors(containerColor = container, contentColor = content),
+        elevation = ButtonDefaults.buttonElevation(defaultElevation = 4.dp),
+        shape = CircleShape,
+        contentPadding = PaddingValues(horizontal = 6.dp),
+        modifier = Modifier.weight(1f).height(52.dp)
+    ) {
+        if (loading) {
+            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = content, strokeWidth = 2.dp)
+        } else {
+            if (iconRes != null) {
+                Image(painterResource(id = iconRes), contentDescription = null, modifier = Modifier.size(20.dp), colorFilter = ColorFilter.tint(content))
+                Spacer(modifier = Modifier.width(4.dp))
+            }
+            Text(label, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false)
+        }
+    }
+}
+
+/**
+ * Kapsel der Fahrt-Anzeige: Ankunft, Zeitverlust voraus („+6 min“, nur wenn es einen gibt), Restzeit, Reststrecke.
+ * Ihre Unterkante ist die Strecke ([TripBand]): gefahrener Teil, eigene Position, Stau, Zwischenziel. In der
+ * Gegenfarbe der Karte, damit sie ohne Rahmen vor ihr steht.
+ */
+@Composable
+private fun TripPill(state: NavigationState, travelMode: TravelMode, byTime: Boolean, onClick: () -> Unit) {
+    val route = state.route ?: return
+    val scale = remember(route, byTime) { TripScale(route, byTime) }
+    val band = scale.band(state.totalDistanceRemaining)
+    val delayMin = Math.round(band.delayS / 60.0).toInt()
+    val bg = MaterialTheme.colorScheme.onSurface
+    val fg = MaterialTheme.colorScheme.surface
+    // Signalfarben passend zum Grund der Kapsel: auf dunklem hell, auf hellem dunkel
+    val onDark = bg.luminance() < 0.5f
+    val warn = if (onDark) Color(0xFFFFB84D) else Color(0xFFB26A00)
+    val jam = if (onDark) Color(0xFFFF6B5E) else Color(0xFFD0312D)
+    val free = if (onDark) Color(0xFF5BD68D) else Color(0xFF1B8A4B)
+    val etaFormat = remember { SimpleDateFormat("HH:mm", Locale.GERMANY) }
+    val eta = remember(state.totalTimeRemaining) {
+        etaFormat.format(Calendar.getInstance().apply { add(Calendar.SECOND, state.totalTimeRemaining.toInt()) }.time)
+    }
+    Row(
+        modifier = Modifier
+            .shadow(8.dp, CircleShape).clip(CircleShape).background(bg)
+            .clickable(onClickLabel = "Aktionen", onClick = onClick)
+            .padding(start = 24.dp, end = 24.dp, top = 12.dp)
+            .shrinkToFit()
+            .drawBehind {
+                val y = size.height - 10.dp.toPx()
+                val w = 4.dp.toPx()
+                fun x(share: Float) = share.coerceIn(0f, 1f) * size.width
+                drawLine(fg.copy(alpha = 0.28f), Offset(0f, y), Offset(size.width, y), w, StrokeCap.Round)
+                // auch ein kurzer Stau bleibt als Strich sichtbar
+                band.jams.forEach { drawLine(jam, Offset(x(it.start), y), Offset(maxOf(x(it.endInclusive), x(it.start) + 3.dp.toPx()), y), w) }
+                drawLine(fg, Offset(0f, y), Offset(x(band.progress), y), w, StrokeCap.Round)
+                band.stop?.let {
+                    drawCircle(bg, 5.dp.toPx(), Offset(x(it), y))
+                    drawCircle(fg, 4.dp.toPx(), Offset(x(it), y), style = Stroke(2.dp.toPx()))
+                }
+                drawCircle(fg, 5.dp.toPx(), Offset(x(band.progress), y))
+            }
+            .padding(bottom = 20.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Auto: Punkt für die Verkehrslage voraus; Rad/Fuß: der Modus
+        if (travelMode == TravelMode.CAR) Box(modifier = Modifier.size(10.dp).background(if (delayMin > 0) warn else free, CircleShape))
+        else Icon(travelMode.icon, contentDescription = travelMode.label, tint = fg, modifier = Modifier.size(20.dp))
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(eta, fontSize = 26.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold, color = if (delayMin > 0) warn else fg, maxLines = 1, softWrap = false)
+        if (delayMin > 0) {
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("+$delayMin min", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = warn, maxLines = 1, softWrap = false)
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Box(modifier = Modifier.size(1.dp, 24.dp).background(fg.copy(alpha = 0.3f)))
+        Spacer(modifier = Modifier.width(12.dp))
+        val rest = fg.copy(alpha = 0.85f)
+        Text(RouteAlternatives.durationLabel(state.totalTimeRemaining), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = rest, maxLines = 1, softWrap = false)
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(state.totalDistanceRemaining.formatDistance(), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = rest, maxLines = 1, softWrap = false)
+    }
+}
+
+/**
+ * Verkleinert den Inhalt gleichmäßig, statt ihn abzuschneiden oder umzubrechen, wenn er breiter ist als der Platz
+ * (lange Werte, schmaler Bildschirm, große Schrift).
+ */
+private fun Modifier.shrinkToFit(): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(Constraints(maxHeight = constraints.maxHeight))
+    val scale = minOf(1f, constraints.maxWidth.toFloat() / placeable.width.coerceAtLeast(1))
+    layout((placeable.width * scale).roundToInt(), (placeable.height * scale).roundToInt()) {
+        placeable.placeWithLayer(0, 0) {
+            scaleX = scale
+            scaleY = scale
+            transformOrigin = TransformOrigin(0f, 0f)
         }
     }
 }

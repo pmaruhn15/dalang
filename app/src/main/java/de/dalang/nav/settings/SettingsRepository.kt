@@ -125,6 +125,11 @@ class SettingsRepository(context: Context) {
             if (url == null) remove("valhalla_base_url") else putString("valhalla_base_url", url)
         }
 
+    /** Fortschrittsband der Fahrt nach Fahrzeit statt nach Strecke: ein Stau ist dann so breit, wie er dauert. */
+    var progressByTime: Boolean
+        get() = prefs.getBoolean("progress_by_time", true)
+        set(value) = prefs.edit { putBoolean("progress_by_time", value) }
+
     /**
      * ÖPNV: Echtzeit-Overlay (Ausfälle, Verspätungen, Gleise) aus zusätzlichen Quellen (transit/RealtimeOverlay).
      * Hauptschalter; aus = nur Transitous. Darunter je Anbieter ein Schalter bzw. bei der DB die Zugangsdaten.

@@ -84,7 +84,9 @@ enum class TrafficLevel {
 data class TrafficSegment(
     val startIndex: Int,  // Index in route geometry
     val endIndex: Int,
-    val level: TrafficLevel
+    val level: TrafficLevel,
+    val durationS: Double = 0.0,  // Fahrzeit durch den Abschnitt bei aktuellem Verkehr; 0 = unbekannt
+    val delayS: Double = 0.0  // davon Zeitverlust gegenüber freier Fahrt
 )
 
 data class Route(
@@ -724,7 +726,7 @@ class RouteRepository(
             }
 
             // Traffic-Segmente aus spans parsen
-            val trafficSegments = parseTrafficSpans(section)
+            val trafficSegments = parseTrafficSpans(section, geometry.lastIndex)
 
             // routeLabels (Routen-Ebene): [{label_type, name: {value, language}}], max. 2 je Route
             val labels = route.optJSONArray("routeLabels")?.let { arr ->
@@ -803,7 +805,7 @@ class RouteRepository(
      * Parst Traffic-Segmente aus HERE spans.
      * HERE liefert dynamicSpeedInfo mit trafficSpeed, baseSpeed, jamFactor etc.
      */
-    private fun parseTrafficSpans(section: JSONObject): List<TrafficSegment> {
+    private fun parseTrafficSpans(section: JSONObject, lastIndex: Int): List<TrafficSegment> {
         val segments = mutableListOf<TrafficSegment>()
         try {
             val spans = section.optJSONArray("spans") ?: return emptyList()
@@ -816,7 +818,7 @@ class RouteRepository(
                 val nextOffset = if (i < spans.length() - 1) {
                     spans.getJSONObject(i + 1).optInt("offset", offset + 1)
                 } else {
-                    offset + 100  // Approximation für letzten Span
+                    lastIndex.coerceAtLeast(offset + 1)  // der letzte Span reicht bis ans Ende der Linie
                 }
 
                 // dynamicSpeedInfo enthält Traffic-Daten
@@ -832,7 +834,12 @@ class RouteRepository(
                         else -> TrafficLevel.GREEN  // Default: frei
                     }
 
-                    segments.add(TrafficSegment(offset, nextOffset, level))
+                    // Fahrzeit aus dem Tempo mit Verkehr, Zeitverlust gegenüber dem Tempo ohne: beides aus derselben
+                    // Angabe wie die Einstufung, damit Farbe, Breite und Minuten zusammenpassen
+                    val lengthM = span.optDouble("length", 0.0)
+                    val durationS = if (trafficSpeed > 0) lengthM / trafficSpeed else span.optDouble("duration", 0.0)
+                    val delayS = if (trafficSpeed > 0 && baseSpeed > 0) (durationS - lengthM / baseSpeed).coerceAtLeast(0.0) else 0.0
+                    segments.add(TrafficSegment(offset, nextOffset, level, durationS, delayS))
                 }
             }
 
@@ -872,7 +879,7 @@ class RouteRepository(
             val next = segments[i]
             if (next.level == current.level && next.startIndex == current.endIndex) {
                 // Zusammenfassen
-                current = current.copy(endIndex = next.endIndex)
+                current = current.copy(endIndex = next.endIndex, durationS = current.durationS + next.durationS, delayS = current.delayS + next.delayS)
             } else {
                 merged.add(current)
                 current = next

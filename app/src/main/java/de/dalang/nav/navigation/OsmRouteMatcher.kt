@@ -124,7 +124,7 @@ internal object OsmRouteMatcher {
         if (segments.isEmpty() || src.isEmpty() || dst.isEmpty()) return emptyList()
         val bounds = segments.flatMap { listOf(it.startIndex, it.endIndex) }.distinct().sorted()
         val mapped = bounds.zip(mapIndices(src, dst, bounds)).toMap()
-        return segments.map { TrafficSegment(mapped.getValue(it.startIndex), mapped.getValue(it.endIndex), it.level) }
+        return segments.map { it.copy(startIndex = mapped.getValue(it.startIndex), endIndex = mapped.getValue(it.endIndex)) }
             .filter { it.endIndex > it.startIndex }
     }
 

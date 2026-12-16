@@ -305,6 +305,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
 
     var preferredFuelType by remember { mutableStateOf(settingsRepository.preferredFuelType) }
     var vehicleRangeKm by remember { mutableStateOf(settingsRepository.vehicleRangeKm) }
+    var progressByTime by remember { mutableStateOf(settingsRepository.progressByTime) }
     var poiSettingsVersion by remember { mutableIntStateOf(0) }  // Trigger für POI Layer Update
 
     // Destinations (Favoriten & letzte Ziele)
@@ -472,6 +473,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                         // Settings aktualisieren
                         preferredFuelType = settingsRepository.preferredFuelType
                         vehicleRangeKm = settingsRepository.vehicleRangeKm
+                        progressByTime = settingsRepository.progressByTime
                         poiSettingsVersion++  // POI Layer Update triggern
                         // Theme-Modus aktualisieren
                         viewModel.setThemeMode(settingsRepository.themeMode)
@@ -697,9 +699,13 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                 navigationState.destinationName?.let { loadingDestinationName = it }
                 viewModel.setTravelMode(mode)
             },
+            speedKmh = Math.round(speed * 3.6f).takeIf { travelMode != TravelMode.WALK },  // zu Fuß sagt das Tempo nichts
+            progressByTime = progressByTime,
+            // von der Fahrt-Anzeige verdeckt nur die Kapsel unten die Karte; die Vorschau misst sich als Ganzes
+            onDriveBarSize = measured(MapPanel.DRIVE),
             modifier = Modifier
                 .align(routePanelAlignment(navigationState.isNavigating))
-                .onSizeChanged(measured(navPanel))
+                .onSizeChanged { if (!navigationState.isNavigating) measured(MapPanel.ROUTE_PREVIEW)(it) }
         )
 
         RouteLoadingPanel(
@@ -979,6 +985,7 @@ fun DrawerContent(
 
     // Piper TTS Toggle State
     var piperTtsEnabled by remember { mutableStateOf(settingsRepository.piperTtsEnabled) }
+    var progressByTime by remember { mutableStateOf(settingsRepository.progressByTime) }
 
     Column(
         modifier = Modifier
@@ -1228,6 +1235,40 @@ fun DrawerContent(
                     piperTtsEnabled = it
                     settingsRepository.piperTtsEnabled = it
                     CrashLogger.log("DrawerContent: Piper TTS ${if (it) "enabled" else "disabled"}")
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = MaterialTheme.colorScheme.primary,
+                    checkedTrackColor = MaterialTheme.colorScheme.primaryContainer
+                )
+            )
+        }
+
+        // Maßstab des Fortschrittsbands in der Fahrt-Anzeige
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {  // Abstand zum Schalter
+                Text(
+                    text = "Fortschritt nach Fahrzeit",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Ein Stau ist so breit, wie er dauert. Aus: nach Strecke",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = progressByTime,
+                onCheckedChange = {
+                    progressByTime = it
+                    settingsRepository.progressByTime = it
+                    onSettingsChanged()
                 },
                 colors = SwitchDefaults.colors(
                     checkedThumbColor = MaterialTheme.colorScheme.primary,
