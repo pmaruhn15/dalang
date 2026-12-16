@@ -41,6 +41,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -187,6 +188,85 @@ fun ModeSwitcher(selected: TravelMode, onSelect: (TravelMode) -> Unit, modifier:
     }
 }
 
+/**
+ * Nächstes Manöver oben über der Karte: Pfeil und Entfernung, darunter die Schildzeile ([RouteStep.sign]) bzw. der
+ * Straßenname, darunter die Spuren. Oben, weil der Blick beim Fahren dort zuerst hinfällt; die Ankunft bleibt unten
+ * ([ActiveNavigationContent]). Querformat: schmale Karte oben links, die Höhe gehört dort der Karte.
+ */
+@Composable
+fun ManeuverBanner(state: NavigationState, travelMode: TravelMode, modifier: Modifier = Modifier) {
+    if (!state.isNavigating || state.route == null) return
+    // Zeige das nächste RELEVANTE Manöver (überspringt "Geradeaus" auf Landstraßen etc.)
+    val displayStep = state.nextRelevantStep ?: state.currentStep
+    val distanceToDisplay = state.distanceToNextRelevantStep()
+    // Falschfahrt / Neuberechnung: statt des (veralteten) Manövers ein Hinweis, Icon nur bei "Bitte wenden"
+    val notice = when {
+        state.wrongWay -> R.drawable.ic_turn_uturn to "Bitte wenden"
+        state.offRoute -> null to "Route wird neu berechnet"
+        // zu Fuß ohne Route in Gehrichtung: die Linie ist nur die Richtung, der Rest unten die Luftlinie
+        state.route.beeline -> null to "Luftlinie zum Ziel"
+        else -> null
+    }
+    // Spuren zusammen mit der ersten Voransage (nach Straßentyp), nicht schon weit vor dem Manöver.
+    val lanes = displayStep?.laneInfo?.takeIf {
+        travelMode == TravelMode.CAR && notice == null && it.lanes.isNotEmpty() &&
+            distanceToDisplay <= lanesShownFromM(state.currentStep, displayStep)
+    }
+    // Manöver noch weit weg: erst die Straße, auf der man bleibt, dann kurz, was danach kommt
+    val stay = if (notice == null) stayOnRoadLine(state.currentStep, state.nextRelevantStep, distanceToDisplay) else null
+    val shape = RoundedCornerShape(20.dp)
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    Column(
+        modifier = modifier
+            .then(
+                if (isLandscape()) Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Start + WindowInsetsSides.Top)).width(360.dp)
+                else Modifier.statusBarsPadding().fillMaxWidth()
+            )
+            .padding(8.dp)
+            .shadow(8.dp, shape).clip(shape).background(MaterialTheme.colorScheme.surface)
+            .pointerInput(Unit) {}  // Berührungen gehören der Anzeige, nicht der Karte darunter
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (notice != null) {
+                notice.first?.let {
+                    Image(painterResource(id = it), contentDescription = null, modifier = Modifier.size(56.dp), colorFilter = ColorFilter.tint(onSurface))
+                    Spacer(modifier = Modifier.width(12.dp))
+                }
+                Text(notice.second, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = onSurface, modifier = Modifier.weight(1f))
+            } else {
+                if (stay == null && displayStep.isRoundabout() && displayStep?.maneuver?.exit != null) {
+                    RoundaboutVisualization(
+                        exitNumber = displayStep.maneuver.exit,
+                        color = onSurface,
+                        turnAngleDeg = state.computeRoundaboutTurnAngleDeg()
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(id = if (stay != null) R.drawable.ic_turn_straight else getTurnIconRes(displayStep)),
+                        contentDescription = "Richtung",
+                        modifier = Modifier.size(56.dp),
+                        colorFilter = ColorFilter.tint(onSurface)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(distanceToDisplay.formatDistance(), fontSize = 30.sp, fontWeight = FontWeight.Bold, color = onSurface)
+                    // Wohin: am Ziel dessen Name, sonst was auf dem Schild steht, sonst die Straße. Zwei Nummern und zwei
+                    // Ziele brauchen eine zweite Zeile
+                    val towards = stay ?: if (displayStep?.maneuver?.type == "arrive") state.destinationName else displayStep?.sign ?: displayStep?.streetName()
+                    if (!towards.isNullOrBlank()) Text(
+                        towards, fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold, color = onSurface,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+        // Eigene Zeile über die volle Breite, damit auch 4–6 Spuren hineinpassen
+        if (lanes != null) LaneGuidancePanel(laneInfo = lanes, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+    }
+}
+
 @Composable
 private fun ActiveNavigationContent(
     state: NavigationState,
@@ -196,10 +276,6 @@ private fun ActiveNavigationContent(
     isMcDonaldsLoading: Boolean = false,
     travelMode: TravelMode = TravelMode.CAR
 ) {
-    // Zeige das nächste RELEVANTE Manöver (überspringt "Geradeaus" auf Landstraßen etc.)
-    val displayStep = state.nextRelevantStep ?: state.currentStep
-    val distanceToDisplay = state.distanceToNextRelevantStep()
-
     // Panel ausgeklappt State - standardmäßig eingeklappt
     var isExpanded by remember { mutableStateOf(false) }
 
@@ -222,116 +298,40 @@ private fun ActiveNavigationContent(
                 isExpanded = !isExpanded
             }
     ) {
-        // Falschfahrt / Neuberechnung: statt des (veralteten) Manövers ein Hinweis, Icon nur bei "Bitte wenden"
-        val notice = when {
-            state.wrongWay -> R.drawable.ic_turn_uturn to "Bitte wenden"
-            state.offRoute -> null to "Route wird neu berechnet"
-            // zu Fuß ohne Route in Gehrichtung: die Linie ist nur die Richtung, der Rest rechts daneben die Luftlinie
-            state.route?.beeline == true -> null to "Luftlinie zum Ziel"
-            else -> null
-        }
-        // Spuren zusammen mit der ersten Voransage (nach Straßentyp), nicht schon weit vor dem Manöver.
-        val hasLanes = travelMode == TravelMode.CAR && notice == null && displayStep?.laneInfo != null && displayStep.laneInfo.lanes.isNotEmpty() &&
-            distanceToDisplay <= lanesShownFromM(state.currentStep, displayStep)
-
-        // Bei Lane-Info: eigene Zeile mit voller Breite, damit auch 4–6 Spuren reinpassen.
-        if (hasLanes) {
-            LaneGuidancePanel(
-                laneInfo = displayStep!!.laneInfo!!,
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
-            )
-        }
-
+        // Ankunftszeit links, Reststrecke und -zeit rechts; das Manöver steht oben ([ManeuverBanner])
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (notice != null) {
-                notice.first?.let {
-                    Image(
-                        painter = painterResource(id = it),
-                        contentDescription = notice.second,
-                        modifier = Modifier.size(64.dp),
-                        colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface)
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
+            val etaFormat = remember { SimpleDateFormat("HH:mm", Locale.GERMANY) }
+            val etaString = remember(state.totalTimeRemaining) {
+                val eta = Calendar.getInstance().apply {
+                    add(Calendar.SECOND, state.totalTimeRemaining.toInt())
                 }
-                Text(
-                    text = notice.second,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.weight(1f)
-                )
-            } else {
-                // Pfeil/Roundabout nur wenn KEINE Lane-Info — sonst zeigt die Lane-Reihe oben das Manöver.
-                if (!hasLanes) {
-                    if (displayStep.isRoundabout() && displayStep?.maneuver?.exit != null) {
-                        RoundaboutVisualization(
-                            exitNumber = displayStep.maneuver.exit,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            turnAngleDeg = state.computeRoundaboutTurnAngleDeg()
-                        )
-                    } else {
-                        Image(
-                            painter = painterResource(id = getTurnIconRes(displayStep)),
-                            contentDescription = "Richtung",
-                            modifier = Modifier.size(64.dp),
-                            colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                }
-
-                // Distanz zum nächsten relevanten Manöver
-                Text(
-                    text = distanceToDisplay.formatDistance(),
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-
-                // Mindestabstand zur rechten Spalte, der Rest des Platzes dehnt sich
-                Spacer(modifier = Modifier.width(12.dp))
-                Spacer(modifier = Modifier.weight(1f))
+                etaFormat.format(eta.time)
             }
-
-            // Ankunftszeit prominent + Restinfos darunter
-            Column(horizontalAlignment = Alignment.End) {
-                val etaFormat = remember { SimpleDateFormat("HH:mm", Locale.GERMANY) }
-                val etaString = remember(state.totalTimeRemaining) {
-                    val eta = Calendar.getInstance().apply {
-                        add(Calendar.SECOND, state.totalTimeRemaining.toInt())
-                    }
-                    etaFormat.format(eta.time)
-                }
-
-                Text(
-                    text = etaString,
-                    fontSize = 32.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    // Rad/Fuß: Modus sichtbar (Auto bleibt wie bisher ohne Symbol)
-                    if (travelMode != TravelMode.CAR) {
-                        Icon(travelMode.icon, contentDescription = travelMode.label, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-                    // Eine Zeile, auch bei langer Strecke: knappe Zeitangabe, und bei vielen Zeichen kleinere Schrift —
-                    // umbrochen schob sich der Text unter die Entfernung zum Manöver
-                    val rest = "${state.totalDistanceRemaining.formatDistance()} • ${RouteAlternatives.durationLabel(state.totalTimeRemaining)}"
-                    Text(
-                        text = rest,
-                        fontSize = if (rest.length > 15) 18.sp else 22.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
+            Text(
+                text = etaString,
+                fontSize = 32.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            // Mindestabstand, der Rest des Platzes dehnt sich
+            Spacer(modifier = Modifier.width(12.dp))
+            Spacer(modifier = Modifier.weight(1f))
+            // Rad/Fuß: Modus sichtbar (Auto bleibt wie bisher ohne Symbol)
+            if (travelMode != TravelMode.CAR) {
+                Icon(travelMode.icon, contentDescription = travelMode.label, tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(22.dp))
+                Spacer(modifier = Modifier.width(6.dp))
             }
+            Text(
+                text = "${state.totalDistanceRemaining.formatDistance()} • ${RouteAlternatives.durationLabel(state.totalTimeRemaining)}",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                softWrap = false
+            )
         }
 
         // Ausklappbarer Bereich mit Buttons
@@ -726,7 +726,7 @@ private fun LaneGuidancePanel(
 ) {
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.Start,
+        horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
         laneInfo.lanes.forEachIndexed { index, lane ->

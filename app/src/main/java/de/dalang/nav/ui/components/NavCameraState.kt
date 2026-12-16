@@ -25,7 +25,7 @@ data class MapObstruction(val top: Int = 0, val bottom: Int = 0, val start: Int 
 
         /**
          * Schätzung, solange nichts gemessen ist: ÖPNV-Panel als Spalte von 360 dp (Querformat) bzw. [transitFraction]
-         * der Höhe, Fahr-Panel etwa 200 dp (höchstens ein Drittel der Höhe), sonst nur die Statusleiste.
+         * der Höhe, Fahr-Panel etwa 84 dp (höchstens ein Drittel der Höhe), sonst nur die Statusleiste.
          */
         fun estimated(
             statusBarPx: Int, navBarPx: Int, safeStartPx: Int, viewH: Int, dpPx: Float,
@@ -33,7 +33,7 @@ data class MapObstruction(val top: Int = 0, val bottom: Int = 0, val start: Int 
         ): MapObstruction = when {
             transit && landscape -> MapObstruction(statusBarPx, 0, safeStartPx + (360 * dpPx).toInt())
             transit -> MapObstruction(statusBarPx, (viewH * transitFraction).toInt())
-            navigating -> MapObstruction(statusBarPx, minOf((200 * dpPx).toInt() + navBarPx, viewH / 3))
+            navigating -> MapObstruction(statusBarPx, minOf((84 * dpPx).toInt() + navBarPx, viewH / 3))
             else -> MapObstruction(statusBarPx)
         }
 
@@ -81,10 +81,12 @@ internal class NavCameraState {
         fun snapDurationMs(distanceM: Double): Int = if (distanceM > JUMP_M) 0 else SNAP_MS
 
         /**
-         * Neigung der Fahransicht. Auto/Rad 60° (Blick die Strecke voraus); zu Fuß flacher — bei 5 km/h zählt die
-         * Umgebung rundum (Hauseingänge, Querungen), nicht was in 300 m kommt.
+         * Neigung der Fahransicht. Auto/Rad 50° (Blick die Strecke voraus) — nicht steiler: der Pfeil sitzt weit unten
+         * ([DRIVE_MARKER_Y]), mit mehr Neigung reichte der obere Bildrand bis an den Horizont, und die Karte müsste ein
+         * Vielfaches an Kacheln laden. Zu Fuß flacher — bei 5 km/h zählt die Umgebung rundum (Hauseingänge, Querungen),
+         * nicht was in 300 m kommt.
          */
-        fun tiltDeg(mode: TravelMode): Double = if (mode == TravelMode.WALK) 40.0 else 60.0
+        fun tiltDeg(mode: TravelMode): Double = if (mode == TravelMode.WALK) 40.0 else 50.0
 
         /**
          * Zu Fuß fester Zoom (~150 m Kartenbreite am Handy): der Tempo-/Manöver-Zoom des Autos pendelte bei
@@ -98,18 +100,20 @@ internal class NavCameraState {
          * unten Platz für die Verbindungsliste; ohne eigenen Rand der Fußweg-Führung danach säße der Pfeil
          * zu weit oben.
          *
-         * Zu Fuß sitzt der Pfeil mitten in der freien Karte (sie dreht um ihn, die Umgebung zählt rundum). Auto/Rad wie
-         * bisher auf Bildschirmmitte, also im unteren Teil der freien Karte (Blick voraus) — dort fiel es nie auf, weil die
-         * Routenvorschau davor mit gleichmäßigem Rand einpasst. Nur wenn das Panel bis dorthin reicht: [minAbovePanelPx]
-         * darüber, höchstens bis zur Mitte der freien Karte.
+         * Zu Fuß sitzt der Pfeil mitten in der freien Karte (sie dreht um ihn, die Umgebung zählt rundum). Auto/Rad weit
+         * unten ([DRIVE_MARKER_Y] der Bildhöhe): was hinter einem liegt, braucht man nicht, voraus soll viel Strecke ins
+         * Bild. Reicht das Panel bis dorthin: [minAbovePanelPx] darüber, höchstens bis zur Mitte der freien Karte.
          */
         fun followPadding(viewW: Int, viewH: Int, o: MapObstruction, walk: Boolean, minAbovePanelPx: Int): DoubleArray {
             val free = (o.top + viewH - o.bottom) / 2.0
-            val y = (if (walk) free else minOf(viewH / 2.0, maxOf((viewH - o.bottom - minAbovePanelPx).toDouble(), free)))
+            val y = (if (walk) free else minOf(viewH * DRIVE_MARKER_Y, maxOf((viewH - o.bottom - minAbovePanelPx).toDouble(), free)))
                 .coerceIn(0.0, viewH.toDouble())
             // oben/unten so viel Rand, dass die Mitte dazwischen bei y liegt
             return doubleArrayOf(o.start.coerceIn(0, viewW / 2).toDouble(), (2 * y - viewH).coerceAtLeast(0.0), 0.0, (viewH - 2 * y).coerceAtLeast(0.0))
         }
+
+        /** Auto/Rad: Höhe des Pfeils in der Fahransicht als Anteil der Bildhöhe von oben. */
+        const val DRIVE_MARKER_Y = 0.8
 
         /**
          * Rand (links, oben, rechts, unten; px), um einen Ausschnitt mit [marginPx] Luft in die freie Karte einzupassen;

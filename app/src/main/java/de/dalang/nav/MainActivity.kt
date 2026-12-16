@@ -67,6 +67,7 @@ import de.dalang.nav.ui.components.FavoriteAddressDialog
 import de.dalang.nav.ui.components.HereSettingsDialog
 import de.dalang.nav.ui.components.MapObstruction
 import de.dalang.nav.ui.components.MapPanel
+import de.dalang.nav.ui.components.ManeuverBanner
 import de.dalang.nav.ui.components.MapViewComposable
 import de.dalang.nav.ui.components.NavCameraState
 import de.dalang.nav.ui.components.NavigationPanel
@@ -337,6 +338,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
     val panelSizes = remember { mutableStateMapOf<Pair<MapPanel, Boolean>, Pair<Int, Int>>() }
     var rootSize by remember { mutableStateOf(IntSize.Zero) }
     var waypointSize by remember { mutableStateOf(IntSize.Zero) }
+    var bannerSize by remember { mutableStateOf(IntSize.Zero) }
 
     // Callback wenn ein gespeichertes Ziel ausgewählt wird
     fun onSavedDestinationSelected(destination: SavedDestination) {
@@ -496,14 +498,18 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             isLoadingRoute -> MapPanel.LOADING
             else -> null
         }
-        val obstruction = MapObstruction.ofShown(WindowInsets.statusBars.getTop(density), shownPanel, sideColumn, panelSizes)
+        // Oben steht während der Fahrt die Manöver-Anzeige, im Hochformat über die ganze Breite: sie verdeckt die Karte
+        // wie die Statusleiste, und was sonst oben rechts sitzt (Zwischenziel, Debug-Knopf), rückt um ihre Höhe nach unten
+        val statusBarPx = WindowInsets.statusBars.getTop(density)
+        val topDropPx = if (navigationState.isNavigating && !sideColumn) (bannerSize.height - statusBarPx).coerceAtLeast(0) else 0
+        val obstruction = MapObstruction.ofShown(statusBarPx + topDropPx, shownPanel, sideColumn, panelSizes)
         fun measured(panel: MapPanel): (IntSize) -> Unit = { panelSizes[panel to sideColumn] = it.width to it.height }
         // Debug-Knopf nach oben, sobald das Panel bis an ihn heranreicht (vor der ersten Messung: ÖPNV-Vorschau im Hochformat)
         val fabOnTop = obstruction?.takeIf { rootSize.height > 0 }?.let { NavCameraState.fabOnTop(rootSize.height, it, density.density) }
             ?: (transitState.open && transitState.active == null && !sideColumn)
         // Oben rechts steht während der Fahrt auch die Zwischenziel-Anzeige: der Knopf rückt dann unter sie
         val waypointShown = navigationState.isNavigating && navigationState.waypoint != null
-        val fabDropPx = if (fabOnTop) NavCameraState.fabDropPx(waypointShown, waypointSize.height, density.density) else 0
+        val fabDropPx = if (fabOnTop) topDropPx + NavCameraState.fabDropPx(waypointShown, waypointSize.height, density.density) else 0
 
         // Karte im Hintergrund
         // displayLocation enthält geglättete + map-gematchte Position
@@ -562,7 +568,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .statusBarsPadding()
-                .padding(top = 12.dp, end = 8.dp)
+                .padding(top = if (topDropPx > 0) with(density) { topDropPx.toDp() } else 12.dp, end = 8.dp)
                 .onSizeChanged { waypointSize = it }
         ) {
             WaypointIndicator(
@@ -573,6 +579,13 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                 onClearWaypoint = { viewModel.clearWaypoint() }
             )
         }
+
+        // Nächstes Manöver oben (Hochformat über die ganze Breite, Querformat oben links)
+        ManeuverBanner(
+            state = navigationState,
+            travelMode = travelMode,
+            modifier = Modifier.align(Alignment.TopStart).onSizeChanged { bannerSize = it }
+        )
 
         // Suchleiste oben mit Menu-Button (versteckt bei Navigation und Routenvorschau)
         if (!navigationState.isNavigating && navigationState.route == null && !isLoadingRoute && !transitState.open) {

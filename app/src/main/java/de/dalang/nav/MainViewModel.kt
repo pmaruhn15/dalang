@@ -1429,7 +1429,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         CrashLogger.log("MainViewModel: Arrived (toDest=${toDest.toInt()}m) — ${p.debugLine()}")
         TripRecorder.event("arrive", "Ziel erreicht", mapOf("toDest" to toDest, "remaining" to p.remainingM, "s" to p.s))
         _navigationState.update { it.copy(hasArrived = true, isNavigating = false) }
-        navigationService?.speakNow("Ziel erreicht")
+        navigationService?.speakNow("Ziel erreicht. $ARRIVAL_THANKS")
         stopNavigation()
         return true
     }

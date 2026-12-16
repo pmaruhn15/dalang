@@ -58,6 +58,8 @@ import org.maplibre.android.style.sources.GeoJsonSource
 private const val OPENFREEMAP_LIGHT = "https://tiles.openfreemap.org/styles/positron"
 /** Abstand zwischen Wiederholungen desselben Straßennamens entlang der Straße (Stil-Vorgabe: ein Viertel davon). */
 private const val ROAD_LABEL_SPACING_PX = 1000f
+/** Ebenen der Stile mit Straßennamen und Nummernschildern (Anfang der Ebenen-Id). */
+private val ROAD_LABEL_LAYERS = listOf("highway-name", "highway_name", "highway-shield", "road_shield")
 // Custom dark style aus Assets (mit ausgeblendeten Einbahnstraßen-Pfeilen und Gehwegen)
 private const val CUSTOM_DARK_STYLE = "asset://map_style_dark.json"
 
@@ -471,10 +473,13 @@ fun MapViewComposable(
     // oben rechts) und über dem Debug-Knopf in Bildschirmmitte; rechts neben Notch/Navigationsleiste des Querformats.
     // Wo der Debug-Knopf dort liegt (oben rechts, oder bei wenig Höhe bis an den Kompass heran), rückt er links neben ihn.
     val screenHeightPx = (LocalConfiguration.current.screenHeightDp * dpPx).toInt()
-    LaunchedEffect(isMapReady, statusBarPx, safeEndPx, screenHeightPx, fabOnTop, fabDropPx) {
+    LaunchedEffect(isMapReady, statusBarPx, safeEndPx, screenHeightPx, fabOnTop, fabDropPx, isNavigating) {
         if (!isMapReady) return@LaunchedEffect
         val (top, end) = NavCameraState.compassMargins(statusBarPx, safeEndPx, dpPx, screenHeightPx, fabOnTop, fabDropPx)
         mapLibreMap?.uiSettings?.setCompassMargins(0, top, end, 0)
+        // Während der Führung kein Kompass-Knopf: die Karte folgt dort der Fahrt- bzw. Blickrichtung und spränge nach
+        // dem Tippen gleich wieder zurück
+        mapLibreMap?.uiSettings?.isCompassEnabled = !isNavigating
     }
 
     // Style-Wechsel bei Änderung (Theme oder Settings)
@@ -502,9 +507,9 @@ fun MapViewComposable(
 
         try {
             map.getStyle { style ->
-                // Straßennamen und -nummern entlang der Linie seltener wiederholen: der Stil setzt sie so dicht, dass
+                // Straßennamen und Nummernschilder entlang der Linie seltener wiederholen: der Stil setzt sie so dicht, dass
                 // derselbe Name beim Fahren mehrfach im Bild steht
-                style.layers.filter { it.id.startsWith("highway-name") || it.id.startsWith("highway_name") }
+                style.layers.filter { layer -> ROAD_LABEL_LAYERS.any { layer.id.startsWith(it) } }
                     .forEach { it.setProperties(PropertyFactory.symbolSpacing(ROAD_LABEL_SPACING_PX)) }
                 val visibility = settingsRepository.getPoiVisibility()
 

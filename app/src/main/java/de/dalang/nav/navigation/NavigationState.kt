@@ -280,7 +280,7 @@ fun announcementText(distanceM: Double, step: RouteStep, guidance: Guidance = Gu
     }
     val dist = if (distanceM >= 950) {
         val km = Math.round(distanceM / 500.0) * 0.5  // auf 0,5 km
-        if (km % 1.0 == 0.0) "${km.toInt()} Kilometern" else "${km.toString().replace('.', ',')} Kilometern"
+        if (km == 1.0) "einem Kilometer" else if (km % 1.0 == 0.0) "${km.toInt()} Kilometern" else "${km.toString().replace('.', ',')} Kilometern"
     } else if (slow != null && distanceM < 95) {
         "${Math.round(distanceM / 10.0) * 10} Metern"
     } else {
@@ -295,6 +295,9 @@ fun announcementText(distanceM: Double, step: RouteStep, guidance: Guidance = Gu
  */
 fun hasArrived(p: RouteProgress, toDestM: Double, guidance: Guidance = Guidance.CAR): Boolean =
     p.atRouteEnd || p.matched && toDestM < guidance.arrivalRadiusDestM && p.remainingM < guidance.arrivalMaxRemainingM
+
+/** Dank nach „Ziel erreicht“: englischer Satz in deutscher Schreibweise, damit die deutsche Stimme ihn mit hörbarem Akzent spricht. */
+const val ARRIVAL_THANKS = "Senk ju for träwelling wis Da Lang."
 
 /** Autobahn (OSM motorway) oder Schnellstraße (geplant >= 85 km/h). */
 fun isFastRoad(roadStep: RouteStep?): Boolean = roadStep?.isMotorway == true || plannedKmh(roadStep) >= 85
@@ -328,30 +331,134 @@ fun RouteStep.toGermanInstruction(): String {
             "right" -> "Rechts halten"
             else -> "Gabelung"
         }
-        "roundabout", "rotary" -> "Im Kreisverkehr"
-        "exit roundabout", "exit rotary" -> "Kreisverkehr verlassen"
+        "roundabout", "rotary" -> maneuver.exit?.let { "Im Kreisverkehr die ${exitPhrase(it)} nehmen" } ?: "Im Kreisverkehr"
+        "exit roundabout", "exit rotary" -> maneuver.exit?.let { "Kreisverkehr an der ${exitPhrase(it, dative = true)} verlassen" } ?: "Kreisverkehr verlassen"
         "new name" -> "Weiter auf der Straße"
         else -> "Weiter"
     }
 
-    // Nur deutsche Straßennamen anhängen (keine englischen OSRM/HERE Instruktionen)
-    // Ein Name gilt als deutsch wenn er keine typischen englischen Phrasen enthält
-    val streetName = instruction.takeIf { name ->
-        name.isNotBlank() &&
-        !name.contains("go ", ignoreCase = true) &&
-        !name.contains("turn ", ignoreCase = true) &&
-        !name.contains("continue ", ignoreCase = true) &&
-        !name.contains("head ", ignoreCase = true) &&
-        !name.contains(" for ", ignoreCase = true) &&
-        !name.contains(" on ", ignoreCase = true) &&
-        !name.contains(" onto ", ignoreCase = true) &&
-        !name.matches(Regex(".*\\d+\\s*(m|km|meters|kilometers).*", RegexOption.IGNORE_CASE))
-    }
+    return streetName()?.let { "$directionText auf $it" } ?: directionText
+}
 
-    return if (streetName != null) {
-        "$directionText auf $streetName"
-    } else {
-        directionText
+private val EXIT_ORDINALS = listOf("erste", "zweite", "dritte", "vierte", "fünfte", "sechste", "siebte", "achte")
+
+/** „zweite Ausfahrt“, mit [dative] „zweiten Ausfahrt“; jenseits der ausgeschriebenen Ordnungswörter „Ausfahrt N“. */
+private fun exitPhrase(n: Int, dative: Boolean = false): String =
+    EXIT_ORDINALS.getOrNull(n - 1)?.let { "$it${if (dative) "n" else ""} Ausfahrt" } ?: "Ausfahrt $n"
+
+/**
+ * Straßenname des Steps, oder null: [RouteStep.instruction] kann statt eines Namens eine englische Anweisung des
+ * Routers sein — die gilt nicht als Name (erkannt an typischen englischen Wendungen und Entfernungsangaben).
+ */
+fun RouteStep.streetName(): String? = instruction.takeIf { name ->
+    name.isNotBlank() &&
+    !name.contains("go ", ignoreCase = true) &&
+    !name.contains("turn ", ignoreCase = true) &&
+    !name.contains("continue ", ignoreCase = true) &&
+    !name.contains("head ", ignoreCase = true) &&
+    !name.contains(" for ", ignoreCase = true) &&
+    !name.contains(" on ", ignoreCase = true) &&
+    !name.contains(" onto ", ignoreCase = true) &&
+    !name.matches(Regex(".*\\d+\\s*(m|km|meters|kilometers).*", RegexOption.IGNORE_CASE))
+}
+
+/**
+ * Schildzeile zu einem Manöver: Straßennummer und höchstens zwei Ziele der Wegweisung („Nummer · Ziel, Ziel“), aus den
+ * OSM-Angaben der Straße hinter dem Manöver. [destinations] hat die Form „Nummer, Nummer: Ziel, Ziel“ oder nennt nur
+ * Ziele oder nur Nummern (die zählen dann nicht noch einmal als Ziel); [ref] ist die Nummer der Straße selbst. Ohne
+ * Wegweisung nur die Nummer, und die nur, wenn die Straße keinen Namen hat (Autobahn, Bundesstraße) — sonst null: dann
+ * sagt der Straßenname mehr.
+ */
+fun signLine(ref: String, destinations: String, name: String): String? {
+    val parts = destinations.split(": ", limit = 2)
+    val roads = splitRefs(if (parts.size == 2) parts[0] else ref)
+    val towards = parts.last().split(",").map { it.trim() }.filter { it.isNotEmpty() && it !in roads }.distinct().take(2)
+    return when {
+        towards.isNotEmpty() -> listOf(roads.take(2), towards).filter { it.isNotEmpty() }.joinToString(" · ") { it.joinToString(", ") }
+        name.isBlank() && roads.isNotEmpty() -> roads.first()
+        else -> null
+    }
+}
+
+private fun splitRefs(refs: String): List<String> = refs.split(",", ";").map { it.trim() }.filter { it.isNotEmpty() }
+
+/**
+ * Nummer der Straße hinter einem Manöver: ihre eigene ([ref]), sonst die erste der Wegweisung ([destinations] in der
+ * Form „Nummer, Nummer: Ziel“) — Rampen tragen selbst keine. null = keine Nummer bekannt.
+ */
+fun roadRef(ref: String, destinations: String): String? =
+    (splitRefs(ref) + splitRefs(destinations.substringBefore(": ", ""))).firstOrNull()
+
+/** Ab dieser Entfernung zum nächsten Manöver nennt die Anzeige zuerst die Straße, auf der man bleibt ([stayOnRoadLine]). */
+const val STAY_LINE_FROM_M = 2000
+
+/** Anweisungen, die mit einem Hauptwort beginnen: mitten im Satz bleibt ihr Anfang groß. */
+private val NOUN_STARTS = setOf("Kreisverkehr", "Ausfahrt", "Gabelung", "Ziel")
+
+/**
+ * Textzeile der Anzeige, solange das nächste Manöver [next] noch weit weg ist ([distanceM]): „auf <Straße> bleiben,
+ * dann <Manöver>“. Die Schildzeile eines fernen Manövers allein sagt nicht, was bis dahin zu tun ist. Weit heißt:
+ * weiter als [STAY_LINE_FROM_M] und als der Punkt, ab dem die Spuren erscheinen ([lanesShownFromM]). null = nah genug,
+ * das Ziel selbst (dort steht sein Name), oder die Straße von [current] hat weder Namen noch Nummer: dann gilt die
+ * Schildzeile.
+ */
+fun stayOnRoadLine(current: RouteStep?, next: RouteStep?, distanceM: Double): String? {
+    if (next == null || next.maneuver.type == "arrive" || distanceM <= maxOf(STAY_LINE_FROM_M, lanesShownFromM(current, next))) return null
+    // die Nummer einer Rampe ist die ihrer Wegweisung, also die der Straße danach
+    val road = current?.streetName() ?: current?.takeIf { it.maneuver.type !in RAMP_TYPES }?.ref ?: return null
+    val then = if (next.maneuver.type in RAMP_TYPES) listOfNotNull("Ausfahrt", next.ref).joinToString(" ")
+        else next.toGermanInstruction().let { if (it.substringBefore(' ') in NOUN_STARTS) it else it.replaceFirstChar { c -> c.lowercase() } }
+    return "auf $road bleiben, dann $then"
+}
+
+/** Binnen so viel Fahrzeit nach einem Manöver bestimmt das Folgemanöver die Spurwahl mit ([preferLanesForNext]). */
+const val LANE_LOOKAHEAD_S = 60.0
+
+/** Manöver ohne Seite, nach der sich eine Spur vorab wählen ließe (nach dem Einfädeln liegen die Spuren ohnehin neu). */
+private val NO_LANE_SIDE_TYPES = setOf("roundabout", "rotary", "exit roundabout", "exit rotary", "merge", "arrive", "depart")
+
+/**
+ * Gabelung, an der man geradeaus auf der Straße bleibt und nur andere Spuren abzweigen — und zwar weniger, als
+ * weiterführen: eine Ausfahrt, an der man vorbeifährt, keine Teilung der Straße.
+ */
+// ponytail: Spurzahl als Näherung für „Ausfahrt oder Teilung“ (ein Kreuz mit schmalem Abzweig gilt als Ausfahrt);
+// genauer ginge es mit der Straßenklasse des Abzweigs, die die Spurdaten nicht enthalten
+private fun RouteStep.passesExit(): Boolean {
+    val (stay, leave) = laneInfo?.lanes?.partition { it.isRecommended } ?: return false
+    return maneuver.type == "fork" && leave.isNotEmpty() && stay.size > leave.size &&
+        stay.all { it.directions == listOf("straight") } && leave.none { "straight" in it.directions }
+}
+
+/**
+ * Spurempfehlungen mit Blick aufs Folgemanöver. Lässt ein Manöver mehrere Spuren zu und folgt binnen
+ * [LANE_LOOKAHEAD_S] Fahrzeit ein Manöver zu einer Seite, bleibt nur die äußerste zugelassene Spur auf dieser Seite
+ * empfohlen: wer eine andere nimmt, muss gleich danach die Spur wechseln. An einer Ausfahrt nur vorbeizufahren
+ * ([passesExit]) zählt dabei nicht als Manöver zu einer Seite — und bleibt selbst nur dann ein Manöver, wenn es so
+ * eine Spur zu empfehlen gibt; sonst gäbe es dort nichts zu tun und nichts anzusagen.
+ */
+// ponytail: Heuristik nach der Seite des Folgemanövers, kennt keine echten Spurverbindungen; bei Fehlempfehlungen
+// die Spuren der Folgekreuzung selbst auswerten
+fun preferLanesForNext(steps: List<RouteStep>): List<RouteStep> {
+    val passing = steps.map { it.passesExit() }
+    return steps.mapIndexed { i, step ->
+        val lanes = step.laneInfo?.lanes.orEmpty()
+        val recommended = lanes.indices.filter { lanes[it].isRecommended }
+        var seconds = step.duration
+        var j = i + 1
+        while (j < steps.size && (passing[j] || !steps[j].isRelevantManeuver())) seconds += steps[j++].duration
+        val next = steps.getOrNull(j)?.maneuver
+        val side = next?.modifier.orEmpty().takeIf { seconds <= LANE_LOOKAHEAD_S && next?.type !in NO_LANE_SIDE_TYPES }.orEmpty()
+        val keep = when {
+            recommended.size < 2 -> null
+            "right" in side -> recommended.last()
+            "left" in side -> recommended.first()
+            else -> null
+        }
+        when {
+            keep != null -> step.copy(laneInfo = LaneInfo(lanes.mapIndexed { k, lane -> lane.copy(isRecommended = k == keep) }, keep))
+            passing[i] -> step.copy(maneuver = step.maneuver.copy(type = "continue", modifier = "straight"))
+            else -> step
+        }
     }
 }
 

@@ -38,7 +38,9 @@ data class RouteStep(
     val geometry: List<LatLng>,
     val laneInfo: LaneInfo? = null,
     val isMotorway: Boolean? = null,  // aus OSM via OSRM-"classes"; null = unbekannt
-    val freeFlowDuration: Double? = null  // unskalierte OSRM-Dauer (Straßentyp-Einstufung)
+    val freeFlowDuration: Double? = null,  // unskalierte OSRM-Dauer (Straßentyp-Einstufung)
+    val sign: String? = null,  // Schildzeile zum Manöver am Anfang des Steps ([signLine]); null = Straßenname genügt
+    val ref: String? = null  // Nummer der Straße dieses Steps ([roadRef]); null = keine bekannt
 )
 
 data class Maneuver(
@@ -971,7 +973,7 @@ class RouteRepository(
                 distance = distance,
                 duration = duration,
                 geometry = geometry,
-                steps = steps,
+                steps = preferLanesForNext(steps),
                 hasTrafficData = false
             )
     }
@@ -1018,6 +1020,7 @@ class RouteRepository(
         val ints = step.optJSONArray("intersections")
         val inter = (0 until (ints?.length() ?: 0)).map { ints!!.getJSONObject(it) }
         val name = step.optString("name", "")
+        val ref = step.optString("ref", "")
         fun motorway(i: JSONObject?) = if (hasClasses) i?.let { isOsrmMotorwayIntersection(it) } ?: false else null
 
         // Spuraufteilungen innerhalb des Steps (k >= 1; k = 0 ist das Manöver selbst)
@@ -1054,7 +1057,9 @@ class RouteRepository(
                     geometry = partGeom,
                     // Lane-Info aus intersections[0] = Kreuzung des Manövers (OSM turn:lanes)
                     laneInfo = inter.firstOrNull()?.let { parseIntersectionLanes(it) } ?: lanesBefore,
-                    isMotorway = motorway(inter.firstOrNull())
+                    isMotorway = motorway(inter.firstOrNull()),
+                    sign = signLine(ref, step.optString("destinations", ""), name),
+                    ref = roadRef(ref, step.optString("destinations", ""))
                 )
             } else {
                 val s = splits[p - 1]
@@ -1067,7 +1072,9 @@ class RouteRepository(
                     maneuver = Maneuver("fork", s.side, s.loc),
                     geometry = partGeom,
                     laneInfo = s.lanes,
-                    isMotorway = motorway(inter[s.k])
+                    isMotorway = motorway(inter[s.k]),
+                    sign = signLine(ref, "", name),  // man bleibt auf derselben Straße: nur deren Nummer
+                    ref = roadRef(ref, "")
                 )
             }
         }
