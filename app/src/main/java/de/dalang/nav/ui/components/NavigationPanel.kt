@@ -329,8 +329,9 @@ private fun DriveBar(
                 DriveAction("Beenden", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.onError, onClick = onStop)
             }
         }
-        // solange ein Umleitungsangebot läuft, kein Tempo: das Angebot braucht die Höhe
-        if (speedKmh != null && rerouteOffer == null) Column(
+        // solange ein Umleitungsangebot läuft oder die Aktionen offen sind, kein Tempo: beides braucht die Höhe,
+        // sonst läge es über der eigenen Position
+        if (speedKmh != null && rerouteOffer == null && !isExpanded) Column(
             modifier = Modifier
                 .align(Alignment.Start)
                 .padding(start = 12.dp, bottom = 10.dp)

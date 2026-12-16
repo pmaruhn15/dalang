@@ -483,7 +483,16 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         }
     ) {
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState, Modifier.navigationBarsPadding()) },
+        snackbarHost = {
+            // während der Fahrt über der Fahrt-Anzeige: sonst verdeckt eine Meldung Ankunft und Restzeit
+            val side = routePanelAlignment(isNavigating = false) == Alignment.BottomStart
+            val barPx = panelSizes[MapPanel.DRIVE to side]?.second?.takeIf { navigationState.isNavigating }
+            SnackbarHost(
+                snackbarHostState,
+                if (barPx != null) Modifier.padding(bottom = with(LocalDensity.current) { barPx.toDp() })
+                else Modifier.navigationBarsPadding()
+            )
+        },
         // Edge-to-edge: Karte und Panels bis an den Bildschirmrand; Abstand zu Status-/Navigationsleiste
         // halten die Elemente selbst (statusBarsPadding bzw. navigationBars-Padding in den Panels).
         contentWindowInsets = WindowInsets(0, 0, 0, 0)
