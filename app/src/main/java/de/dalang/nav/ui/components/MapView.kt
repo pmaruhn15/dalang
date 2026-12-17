@@ -27,6 +27,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import de.dalang.nav.R
 import de.dalang.nav.navigation.LatLng
+import de.dalang.nav.navigation.OsmRouteMatcher
 import de.dalang.nav.navigation.Poi
 import de.dalang.nav.navigation.PoiType
 import de.dalang.nav.navigation.PreviewLine
@@ -36,6 +37,8 @@ import de.dalang.nav.navigation.RerouteOffer
 import de.dalang.nav.navigation.TrafficLevel
 import de.dalang.nav.navigation.TrafficSegment
 import de.dalang.nav.navigation.TravelMode
+import de.dalang.nav.navigation.passedLine
+import de.dalang.nav.navigation.routeAlongM
 import de.dalang.nav.settings.FuelType
 import de.dalang.nav.settings.SettingsRepository
 import de.dalang.nav.transit.TransitItinerary
@@ -48,6 +51,9 @@ import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.maps.MapView
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.Style
+import org.maplibre.android.style.expressions.Expression
+import org.maplibre.android.style.layers.FillExtrusionLayer
+import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
@@ -96,6 +102,7 @@ fun MapViewComposable(
     fabOnTop: Boolean = false,  // der Debug-Knopf sitzt oben rechts (Platz des Kompass-Knopfs: NavCameraState.compassMargins)
     fabDropPx: Int = 0,  // … und ist um so viel nach unten gerückt (Zwischenziel-Anzeige darüber)
     transitFit: Boolean = true,  // false: die Kamera nicht (wieder) auf die ganze Verbindung einpassen (am Ziel)
+    routeRemainingM: Double? = null,  // Fahrt: so weit ist es auf [route] noch bis zum Ziel (gefahrener Teil der Linie); null = keine
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -192,7 +199,9 @@ fun MapViewComposable(
             // gemessenes Panel: in die freie Karte einpassen (Querformat: rechts neben die Spalte); sonst gleichmäßiger Rand
             val pad = obstruction?.let { NavCameraState.fitPadding(mapView?.width ?: 0, mapView?.height ?: 0, it, 100) }
                 ?: intArrayOf(100, 100, 100, 100)
-            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), pad[0], pad[1], pad[2], pad[3]), 1000)
+            // Norden oben, ohne Neigung: nach einer Fahrt steht die Kamera geneigt in Fahrtrichtung, und darin passt der
+            // Ausschnitt nicht
+            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 0.0, 0.0, pad[0], pad[1], pad[2], pad[3]), 1000)
         } catch (e: Exception) {
             CrashLogger.logError("MapView", "Camera bounds animation failed", e)
         }
@@ -511,6 +520,7 @@ fun MapViewComposable(
                 // derselbe Name beim Fahren mehrfach im Bild steht
                 style.layers.filter { layer -> ROAD_LABEL_LAYERS.any { layer.id.startsWith(it) } }
                     .forEach { it.setProperties(PropertyFactory.symbolSpacing(ROAD_LABEL_SPACING_PX)) }
+                add3dBuildings(style, isDarkTheme)
                 val visibility = settingsRepository.getPoiVisibility()
 
                 // Restaurant Layer
@@ -567,7 +577,6 @@ fun MapViewComposable(
     var isMarkerSetup by remember { mutableStateOf(false) }
 
     // Standort-Marker Setup (nur einmal beim Theme-Wechsel)
-    val positionArrowColor = if (isDarkTheme) Color.WHITE else Color.BLACK
     LaunchedEffect(isMapReady, styleVersion, isDarkTheme) {
         if (!isMapReady) return@LaunchedEffect
         val map = mapLibreMap ?: return@LaunchedEffect
@@ -585,19 +594,7 @@ fun MapViewComposable(
                     }
 
                     // Icon mit theme-abhängiger Farbe erstellen
-                    val drawable = ContextCompat.getDrawable(context, R.drawable.ic_position_arrow)?.mutate()
-                    if (drawable != null) {
-                        drawable.setTint(positionArrowColor)
-                        val bitmap = Bitmap.createBitmap(
-                            drawable.intrinsicWidth,
-                            drawable.intrinsicHeight,
-                            Bitmap.Config.ARGB_8888
-                        )
-                        val canvas = Canvas(bitmap)
-                        drawable.setBounds(0, 0, canvas.width, canvas.height)
-                        drawable.draw(canvas)
-                        style.addImage("position-arrow", bitmap)
-                    }
+                    style.addImage("position-arrow", positionArrowBitmap(dpPx, isDarkTheme))
 
                     // Initiale Position (wird durch Animation aktualisiert)
                     val initialLocation = currentLocation ?: LatLng(51.1657, 10.4515)
@@ -710,6 +707,10 @@ fun MapViewComposable(
         }
     }
 
+    // Gefahrener Teil der Route: Meter ab Start je Punkt ihrer Linie und der Stand der grauen Linie darüber
+    val passedCum = remember(route) { route?.geometry?.let { OsmRouteMatcher.cumulative(it) } }
+    val passed = remember(route) { PassedTrack() }
+
     // Route zeichnen (mit Traffic-Farben wenn verfügbar)
     LaunchedEffect(route, isNavigating, previewLines, rerouteOffer, isMapReady, styleVersion, isDarkTheme) {
         if (!isMapReady) return@LaunchedEffect
@@ -718,7 +719,8 @@ fun MapViewComposable(
         try {
             map.getStyle { style ->
                 try {
-                    // Vorhandene Route und Traffic-Layer entfernen
+                    // Vorhandene Route und Traffic-Layer entfernen; der gefahrene Teil kommt danach wieder obenauf
+                    removePassed(style)
                     try {
                         style.removeLayer("route-layer")
                         style.removeSource("route-source")
@@ -778,6 +780,7 @@ fun MapViewComposable(
                         // Vorschau: andere Routen nur abweichend grau + Badges; Fahrt: keine grauen Linien, nur Angebot (grün)
                         if (previewLines.isNotEmpty()) drawPreviewLines(style, previewLines, isDarkTheme)
                         if (isNavigating && rerouteOffer != null) drawRerouteOffer(style, rerouteOffer, isDarkTheme)
+                        if (isNavigating && passedCum != null && passedCum.size == route.geometry.size) showPassed(style, route.geometry, passedCum, passed, isDarkTheme, create = true)
 
                         // Location-Layer nach oben bringen (über Route)
                         bringLocationLayerToTop(style, shownPose.rotation)
@@ -792,6 +795,18 @@ fun MapViewComposable(
         } catch (e: Exception) {
             CrashLogger.logError("MapView", "getStyle failed in LaunchedEffect", e)
         }
+    }
+
+    // Gefahrener Teil der Route in Grau, mit jedem Standort ein Stück weiter
+    LaunchedEffect(routeRemainingM, isNavigating, isMapReady) {
+        val line = route?.geometry ?: return@LaunchedEffect
+        val cum = passedCum ?: return@LaunchedEffect
+        // eine Luftlinie ist kein Weg, auf dem man etwas zurücklegt
+        if (!isMapReady || !isNavigating || routeRemainingM == null || line.size < 2 || route.beeline) return@LaunchedEffect
+        // erst bis zum vorigen Standort: der Pfeil gleitet noch dorthin, wo die Fahrt schon ist — Grau vor ihm sähe falsch aus
+        passed.alongM = passed.nextM
+        passed.nextM = routeAlongM(route, cum.last(), routeRemainingM)
+        mapLibreMap?.getStyle { style -> showPassed(style, line, cum, passed, isDarkTheme) }
     }
 
     // ÖPNV-Verbindung: Fahrten in Linienfarbe, Fußwege gestrichelt, Ein-/Ausstiege (TransitMapLayers); null räumt ab.
@@ -1422,6 +1437,104 @@ private fun calculateDynamicZoom(speedMs: Float, distanceToManeuver: Double): Do
 
     // Kombination: Basis-Zoom + Distanz-Bonus, max 18.5
     return (speedZoom + distanceBonus).coerceIn(14.0, 18.5)
+}
+
+/**
+ * Positionspfeil in der Farbe der Route, mit feinem Rand in der Gegenfarbe und weichem Schatten: so hebt er sich von
+ * der Routenlinie ab, auf der er liegt. Der Pfeil (48 dp) sitzt mittig im Bild, ringsum Platz für Rand und Schatten.
+ */
+private fun positionArrowBitmap(dpPx: Float, isDarkTheme: Boolean): Bitmap {
+    val pad = 8f
+    fun px(dp: Float) = (dp + pad) * dpPx
+    val bitmap = Bitmap.createBitmap((64 * dpPx).toInt(), (64 * dpPx).toInt(), Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    val arrow = android.graphics.Path().apply {
+        moveTo(px(24f), px(4f)); lineTo(px(40f), px(40f)); lineTo(px(24f), px(32f)); lineTo(px(8f), px(40f)); close()
+    }
+    // die Strichbreite rundet die Ecken
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL_AND_STROKE; strokeJoin = Paint.Join.ROUND }
+    paint.color = if (isDarkTheme) Color.rgb(17, 17, 17) else Color.WHITE
+    paint.strokeWidth = 8.5f * dpPx
+    paint.setShadowLayer(2.5f * dpPx, 0f, 0f, Color.argb(if (isDarkTheme) 178 else 102, 0, 0, 0))
+    canvas.drawPath(arrow, paint)
+    paint.clearShadowLayer()
+    paint.color = MapColors.routeColor(isDarkTheme)
+    paint.strokeWidth = 4f * dpPx
+    canvas.drawPath(arrow, paint)
+    return bitmap
+}
+
+/** Ab so vielen Punkten im wachsenden Stück des gefahrenen Teils rückt das feste nach. */
+private const val PASSED_NEAR_POINTS = 200
+private val PASSED_PARTS = listOf("far", "near")
+
+/**
+ * Stand der grauen Linie über dem gefahrenen Teil der Route: bis Punkt [far] der Linie liegt sie fest, dahinter wächst
+ * sie bis [alongM] Meter nach dem Start. [nextM] = der jüngste Standort; gezeichnet wird er erst mit dem nächsten.
+ */
+private class PassedTrack {
+    var far = 0
+    var alongM = 0.0
+    var nextM = 0.0
+}
+
+private fun removePassed(style: Style) {
+    PASSED_PARTS.forEach {
+        style.removeLayer("passed-$it-layer")
+        style.removeSource("passed-$it-source")
+    }
+}
+
+/**
+ * Legt den gefahrenen Teil der Route grau über ihre Linie. In zwei Stücken: das hintere liegt fest und rückt nur nach,
+ * wenn das vordere lang wird — so bleibt klein, was mit jedem Standort neu gesetzt wird. [create] legt die Ebenen
+ * zuoberst an (der Positionspfeil gehört danach wieder darüber); ohne sie ändert sich nur, was schon liegt.
+ */
+private fun showPassed(style: Style, line: List<LatLng>, cum: DoubleArray, track: PassedTrack, isDarkTheme: Boolean, create: Boolean = false) {
+    try {
+        val created = style.getSource("passed-far-source") == null
+        if (created && !create) return
+        var near = passedLine(line, cum, track.alongM, track.far)
+        val moved = near.size > PASSED_NEAR_POINTS
+        if (moved) {
+            track.far += near.size - 2  // der letzte Punkt der Linie vor dem Standort
+            near = passedLine(line, cum, track.alongM, track.far)
+        }
+        if (created) PASSED_PARTS.forEach {
+            style.addSource(GeoJsonSource("passed-$it-source", multiLineGeoJson(emptyList())))
+            // etwas breiter als die Route, damit auch die Verkehrsfarbe darunter verschwindet
+            style.addLayer(LineLayer("passed-$it-layer", "passed-$it-source").withProperties(
+                PropertyFactory.lineColor(MapColors.altLine(isDarkTheme)), PropertyFactory.lineWidth(7f),
+                PropertyFactory.lineCap(Property.LINE_CAP_ROUND), PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)))
+        }
+        if (created || moved) style.getSourceAs<GeoJsonSource>("passed-far-source")?.setGeoJson(multiLineGeoJson(listOf(line.subList(0, track.far + 1))))
+        style.getSourceAs<GeoJsonSource>("passed-near-source")?.setGeoJson(multiLineGeoJson(listOf(near)))
+    } catch (e: Exception) {
+        CrashLogger.logError("MapView", "showPassed failed", e)
+    }
+}
+
+/**
+ * Gebäude als Körper in ihrer Höhe, leicht durchsichtig — nur nah herangezoomt, wo die geneigte Fahransicht sie zeigt.
+ * Direkt über den Grundrissen, also unter Beschriftungen und allem, was später dazukommt (Route, Marker). Bringt der
+ * Stil schon Körper mit, bleibt er, wie er ist.
+ */
+private fun add3dBuildings(style: Style, isDarkTheme: Boolean) {
+    try {
+        if (style.layers.any { it is FillExtrusionLayer }) return
+        val flat = style.layers.filterIsInstance<FillLayer>().lastOrNull { it.sourceLayer == "building" } ?: return
+        val layer = FillExtrusionLayer("building-3d", flat.sourceId).withSourceLayer("building").withProperties(
+            PropertyFactory.fillExtrusionColor(android.graphics.Color.parseColor(if (isDarkTheme) "#2E2E32" else "#D0D0CA")),
+            PropertyFactory.fillExtrusionHeight(Expression.get("render_height")),
+            PropertyFactory.fillExtrusionBase(Expression.get("render_min_height")),
+            PropertyFactory.fillExtrusionOpacity(0.4f))
+        // Umrisse, deren Teile einzeln erfasst sind, zählen nicht doppelt
+        layer.setFilter(Expression.not(Expression.has("hide_3d")))
+        layer.minZoom = 15f
+        style.addLayerAbove(layer, flat.id)
+    } catch (e: Exception) {
+        CrashLogger.logError("MapView", "add3dBuildings failed", e)
+    }
 }
 
 /**

@@ -536,6 +536,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
             destination = navigationState.destination.takeIf { !transitState.finished },
             route = transitWalk?.route ?: navigationState.route,
             isNavigating = navigationState.isNavigating || transitWalk != null,
+            routeRemainingM = navigationState.totalDistanceRemaining.takeIf { navigationState.isNavigating && transitWalk == null },
             transitItinerary = transitOnMap,
             // Kamera-Ausschnitt: unten Platz fürs Panel lassen (Querformat-Vorschau: Spalte links, unten frei)
             transitPanelFraction = if (sideColumn) 0.1f else if (transitState.active != null) 0.35f else 0.65f,
@@ -708,7 +709,6 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                 navigationState.destinationName?.let { loadingDestinationName = it }
                 viewModel.setTravelMode(mode)
             },
-            speedKmh = Math.round(speed * 3.6f).takeIf { travelMode != TravelMode.WALK },  // zu Fuß sagt das Tempo nichts
             progressByTime = progressByTime,
             // von der Fahrt-Anzeige verdeckt nur die Kapsel unten die Karte; die Vorschau misst sich als Ganzes
             onDriveBarSize = measured(MapPanel.DRIVE),

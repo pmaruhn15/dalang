@@ -299,6 +299,9 @@ fun hasArrived(p: RouteProgress, toDestM: Double, guidance: Guidance = Guidance.
 /** Dank nach „Ziel erreicht“: englischer Satz in deutscher Schreibweise, damit die deutsche Stimme ihn mit hörbarem Akzent spricht. */
 const val ARRIVAL_THANKS = "Senk ju for träwelling wis Da Lang."
 
+/** Ruf zum Fahrtbeginn; so geschrieben, wie ihn die deutsche Stimme sprechen soll. */
+const val START_CALL = "Lets facking go"
+
 /** Autobahn (OSM motorway) oder Schnellstraße (geplant >= 85 km/h). */
 fun isFastRoad(roadStep: RouteStep?): Boolean = roadStep?.isMotorway == true || plannedKmh(roadStep) >= 85
 

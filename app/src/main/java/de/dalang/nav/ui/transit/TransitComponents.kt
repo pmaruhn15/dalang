@@ -148,12 +148,12 @@ fun otherDayLabel(time: Instant, zone: ZoneId, now: Instant = Instant.now()): St
     return if (day == now.atZone(zone).toLocalDate()) null else OTHER_DAY.format(day)
 }
 
-/** „5 min“, „jetzt“ bzw. „1 h 05“. */
+/** „5 min“, „jetzt“ bzw. „1:05 h“. */
 fun countdownLabel(seconds: Long): String {
     val m = Math.floorDiv(seconds, 60L)
     return when {
         m <= 0 -> "jetzt"
-        m >= 60 -> "${m / 60} h ${"%02d".format(m % 60)}"
+        m >= 60 -> "${m / 60}:${"%02d".format(m % 60)} h"
         else -> "$m min"
     }
 }

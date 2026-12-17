@@ -249,10 +249,10 @@ object RouteAlternatives {
     fun viaLabel(route: Route, others: List<Route>): String? =
         route.labels.firstOrNull { l -> others.none { l in it.labels } }
 
-    /** Dauer gerundet (nicht abgeschnitten): „48 min“, „1 h 05“. */
+    /** Dauer gerundet (nicht abgeschnitten): „48 min“, „1:05 h“. */
     fun durationLabel(seconds: Double): String {
         val m = Math.round(seconds / 60.0).toInt()
-        return if (m >= 60) "${m / 60} h ${"%02d".format(m % 60)}" else "$m min"
+        return if (m >= 60) "${m / 60}:${"%02d".format(m % 60)} h" else "$m min"
     }
 
     // --- Umleitung während der Fahrt (Entscheidungen 1/2 des Nutzers) ---

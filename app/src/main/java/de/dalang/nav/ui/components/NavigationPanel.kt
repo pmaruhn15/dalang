@@ -82,7 +82,6 @@ fun NavigationPanel(
     onKeepRoute: () -> Unit = {},
     travelMode: TravelMode = TravelMode.CAR,
     onSelectMode: (TravelMode) -> Unit = {},
-    speedKmh: Int? = null,
     progressByTime: Boolean = true,
     onDriveBarSize: (IntSize) -> Unit = {},
     modifier: Modifier = Modifier
@@ -105,7 +104,6 @@ fun NavigationPanel(
             travelMode = travelMode,
             rerouteOffer = rerouteOffer,
             onKeepRoute = onKeepRoute,
-            speedKmh = speedKmh,
             progressByTime = progressByTime,
             bottomInset = navigationBarHeight,
             onBarSize = onDriveBarSize
@@ -280,9 +278,8 @@ fun ManeuverBanner(state: NavigationState, travelMode: TravelMode, modifier: Mod
 
 /**
  * Fahrt-Anzeige unten: eine schwebende Kapsel statt einer Leiste über die ganze Breite — die Karte reicht bis an den
- * Rand. Tippen blendet die Aktionen einige Sekunden ein; links über der Kapsel steht das eigene Tempo ([speedKmh],
- * null = keins zeigen). [onBarSize] meldet, was die Kapsel samt Abstand zum unteren Rand von der Karte verdeckt, dazu
- * ein Umleitungsangebot darüber: Tempo und Aktionen stehen am Rand bzw. nur kurz und zählen dafür nicht.
+ * Rand. Tippen blendet die Aktionen einige Sekunden ein. [onBarSize] meldet, was die Kapsel samt Abstand zum unteren
+ * Rand von der Karte verdeckt, dazu ein Umleitungsangebot darüber: die Aktionen stehen nur kurz und zählen dafür nicht.
  */
 @Composable
 private fun DriveBar(
@@ -294,7 +291,6 @@ private fun DriveBar(
     travelMode: TravelMode,
     rerouteOffer: RerouteOffer?,
     onKeepRoute: () -> Unit,
-    speedKmh: Int?,
     progressByTime: Boolean,
     bottomInset: Dp,
     onBarSize: (IntSize) -> Unit
@@ -328,20 +324,6 @@ private fun DriveBar(
                 }
                 DriveAction("Beenden", MaterialTheme.colorScheme.error, MaterialTheme.colorScheme.onError, onClick = onStop)
             }
-        }
-        // solange ein Umleitungsangebot läuft oder die Aktionen offen sind, kein Tempo: beides braucht die Höhe,
-        // sonst läge es über der eigenen Position
-        if (speedKmh != null && rerouteOffer == null && !isExpanded) Column(
-            modifier = Modifier
-                .align(Alignment.Start)
-                .padding(start = 12.dp, bottom = 10.dp)
-                .shadow(6.dp, CircleShape).clip(CircleShape).background(surface)
-                .size(66.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Text("$speedKmh", fontSize = 25.sp, lineHeight = 26.sp, fontWeight = FontWeight.Bold, color = onSurface)
-            Text("km/h", fontSize = 11.sp, lineHeight = 12.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Column(
             modifier = Modifier.onSizeChanged(onBarSize).padding(start = 8.dp, end = 8.dp, bottom = bottomInset + 12.dp),
@@ -397,7 +379,12 @@ private fun RowScope.DriveAction(
 private fun TripPill(state: NavigationState, travelMode: TravelMode, byTime: Boolean, onClick: () -> Unit) {
     val route = state.route ?: return
     val scale = remember(route, byTime) { TripScale(route, byTime) }
-    val band = scale.band(state.totalDistanceRemaining)
+    val onRoute = scale.band(state.totalDistanceRemaining)
+    // Der Fortschritt gilt der ganzen Fahrt: eine neu berechnete Route setzt dort fort, wo die Anzeige stand
+    val shown = remember { floatArrayOf(0f) }
+    val done = remember(route) { TripBand.doneBefore(shown[0], onRoute.progress) }
+    val band = onRoute.after(done)
+    SideEffect { shown[0] = band.progress }
     val delayMin = Math.round(band.delayS / 60.0).toInt()
     val bg = MaterialTheme.colorScheme.onSurface
     val fg = MaterialTheme.colorScheme.surface
@@ -405,7 +392,6 @@ private fun TripPill(state: NavigationState, travelMode: TravelMode, byTime: Boo
     val onDark = bg.luminance() < 0.5f
     val warn = if (onDark) Color(0xFFFFB84D) else Color(0xFFB26A00)
     val jam = if (onDark) Color(0xFFFF6B5E) else Color(0xFFD0312D)
-    val free = if (onDark) Color(0xFF5BD68D) else Color(0xFF1B8A4B)
     val etaFormat = remember { SimpleDateFormat("HH:mm", Locale.GERMANY) }
     val eta = remember(state.totalTimeRemaining) {
         etaFormat.format(Calendar.getInstance().apply { add(Calendar.SECOND, state.totalTimeRemaining.toInt()) }.time)
@@ -433,10 +419,11 @@ private fun TripPill(state: NavigationState, travelMode: TravelMode, byTime: Boo
             .padding(bottom = 20.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Auto: Punkt für die Verkehrslage voraus; Rad/Fuß: der Modus
-        if (travelMode == TravelMode.CAR) Box(modifier = Modifier.size(10.dp).background(if (delayMin > 0) warn else free, CircleShape))
-        else Icon(travelMode.icon, contentDescription = travelMode.label, tint = fg, modifier = Modifier.size(20.dp))
-        Spacer(modifier = Modifier.width(12.dp))
+        // Rad/Fuß: der Modus. Beim Auto zeigt schon die Farbe der Ankunftszeit, ob Stau voraus liegt
+        if (travelMode != TravelMode.CAR) {
+            Icon(travelMode.icon, contentDescription = travelMode.label, tint = fg, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(12.dp))
+        }
         Text(eta, fontSize = 26.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold, color = if (delayMin > 0) warn else fg, maxLines = 1, softWrap = false)
         if (delayMin > 0) {
             Spacer(modifier = Modifier.width(6.dp))
@@ -689,7 +676,8 @@ private fun Route.trafficDelayS(): Double =
 @Composable
 private fun RouteCards(routes: List<Route>, selected: Int, onSelect: (Int) -> Unit) {
     val etaFormat = remember { SimpleDateFormat("HH:mm", Locale.GERMANY) }
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    // alle Karten so hoch wie die höchste, auch wenn nur eine „über …“ trägt
+    Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         routes.forEachIndexed { i, r ->
             val isSel = i == selected
             val fg = if (isSel) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSurface
@@ -698,6 +686,7 @@ private fun RouteCards(routes: List<Route>, selected: Int, onSelect: (Int) -> Un
             Column(
                 modifier = Modifier
                     .weight(1f)
+                    .fillMaxHeight()
                     .clip(RoundedCornerShape(12.dp))
                     .background(if (isSel) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surface)
                     .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f), RoundedCornerShape(12.dp))

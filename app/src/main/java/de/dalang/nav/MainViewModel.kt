@@ -208,6 +208,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val clickedLocationAddress: StateFlow<String?> = _clickedLocationAddress.asStateFlow()
 
     private var navigationService: NavigationService? = null
+    /** Erste Ansage einer Fahrt, fällig, bevor der Dienst verbunden war: er spricht sie, sobald er da ist. */
+    private var pendingStartSpeech: String? = null
     private var locationJob: Job? = null
     private var headingJob: Job? = null
     private var searchJob: Job? = null
@@ -221,6 +223,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 navigationService = binder?.getService()
                 navigationService?.voiceEnabled = _voiceEnabled.value
                 serviceBound = true
+                pendingStartSpeech?.let { navigationService?.speak(it) }
+                pendingStartSpeech = null
             } catch (e: Exception) {
                 CrashLogger.logError("MainViewModel", "onServiceConnected failed", e)
             }
@@ -1027,6 +1031,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopNavigation() {
+        pendingStartSpeech = null
         CrashLogger.log("MainViewModel: stopNavigation")
         try {
             // Proaktives Rerouting stoppen (vor TripRecorder.stop: sonst ginge das "expired"-Event verloren)
@@ -1817,8 +1822,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 CrashLogger.log("MainViewModel: Skipping non-relevant instruction: ${step.maneuver.type}")
                 return
             }
-            val instruction = step.toGermanInstruction()
-            navigationService?.speak(instruction)
+            // gesprochen beginnt die Fahrt mit dem Ruf; die Anzeige behält den deutschen Text
+            val instruction = step.toGermanInstruction().replaceFirst("Los geht's", START_CALL)
+            // der Dienst startet mit der Fahrt und ist bei ihrer ersten Ansage oft noch nicht verbunden
+            navigationService?.speak(instruction) ?: run { pendingStartSpeech = instruction }
         } catch (e: Exception) {
             CrashLogger.logError("MainViewModel", "speakInstruction failed", e)
         }
