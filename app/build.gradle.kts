@@ -33,8 +33,8 @@ android {
         applicationId = "de.dalang.nav"
         minSdk = 29
         targetSdk = 34
-        versionCode = 154
-        versionName = "1.9.11"
+        versionCode = 155
+        versionName = "1.9.12"
         // Upload-Link aus Env/CI-Secret, steht nicht im Repo; leer = Upload aus
         buildConfigField("String", "DALANG_DEBUG_UPLOAD_URL", "\"${System.getenv("DALANG_DEBUG_UPLOAD_URL") ?: ""}\"")
         ndk { abiFilters += "arm64-v8a" }  // nur aktuelle 64-Bit-Geräte → APK deutlich kleiner

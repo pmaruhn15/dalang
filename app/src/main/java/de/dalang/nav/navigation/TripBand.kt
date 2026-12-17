@@ -22,10 +22,49 @@ data class TripBand(val progress: Float, val jams: List<ClosedFloatingPointRange
     }
 }
 
-/** Meter ab Start auf der Linie einer Route ([lineM] lang), wenn es laut Route noch [remainingM] bis zum Ziel sind. */
-fun routeAlongM(route: Route, lineM: Double, remainingM: Double): Double {
-    val k = if (route.distance > 0) lineM / route.distance else 1.0  // Länge laut Route → Länge der Linie
-    return (lineM - remainingM * k).coerceIn(0.0, lineM)
+/**
+ * Meter ab Start auf der Linie einer Route ([lineM] lang), wenn noch [remainingM] bis zum Ziel bleiben. Der Rest zählt
+ * entlang der Linie; nur vor dem ersten Standort steht dort die Länge laut Route — dann ist noch nichts gefahren.
+ */
+fun routeAlongM(route: Route, lineM: Double, remainingM: Double): Double =
+    if (remainingM == route.distance) 0.0 else (lineM - remainingM).coerceIn(0.0, lineM)
+
+/** Stück der Linie, in dem [alongM] Meter nach dem Start liegen ([cum] = Meter ab Start je Punkt, mindestens zwei). */
+private fun pieceAt(cum: DoubleArray, alongM: Double): Int =
+    cum.binarySearch(alongM).let { if (it >= 0) it else -it - 2 }.coerceIn(0, cum.lastIndex - 1)
+
+/**
+ * Meter ab Start, an denen [pos] auf der Linie [line] liegt: ihr nächster Punkt, gesucht nur [windowM] um [nearM]
+ * herum — eine Route kann denselben Ort mehrmals berühren.
+ */
+fun alongLine(line: List<LatLng>, cum: DoubleArray, pos: LatLng, nearM: Double, windowM: Double = 150.0): Double {
+    if (line.size < 2) return 0.0
+    val kx = Math.cos(Math.toRadians(pos.lat))  // Grad Länge → Grad Breite: zum Vergleichen der Abstände genügt das
+    var best = nearM
+    var bestD = Double.MAX_VALUE
+    for (i in pieceAt(cum, nearM - windowM)..pieceAt(cum, nearM + windowM)) {
+        val ax = (line[i].lng - pos.lng) * kx
+        val ay = line[i].lat - pos.lat
+        val dx = (line[i + 1].lng - line[i].lng) * kx
+        val dy = line[i + 1].lat - line[i].lat
+        val len2 = dx * dx + dy * dy
+        val t = if (len2 > 0) (-(ax * dx + ay * dy) / len2).coerceIn(0.0, 1.0) else 0.0
+        val d = Math.hypot(ax + t * dx, ay + t * dy)
+        if (d < bestD) {
+            bestD = d
+            best = cum[i] + t * (cum[i + 1] - cum[i])
+        }
+    }
+    return best
+}
+
+/** Richtung der Linie [alongM] Meter nach ihrem Start in Grad ab Nord; null, wenn sie keine hat. */
+fun lineBearing(line: List<LatLng>, cum: DoubleArray, alongM: Double): Float? {
+    if (line.size < 2) return null
+    val at = pieceAt(cum, alongM)
+    // Stücke ohne Länge haben keine Richtung: das nächste davor oder dahinter nehmen
+    val i = (at until line.lastIndex).firstOrNull { cum[it + 1] > cum[it] } ?: (at downTo 0).firstOrNull { cum[it + 1] > cum[it] } ?: return null
+    return de.dalang.nav.util.GeoUtils.calculateBearing(line[i].lat, line[i].lng, line[i + 1].lat, line[i + 1].lng).toFloat()
 }
 
 /**

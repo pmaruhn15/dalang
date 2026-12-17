@@ -92,6 +92,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var progressLogTick = 0
     /** Letzter Fix (roh, auch lastKnownLocation): Alter/Genauigkeit für den Routen-Start, Kurs für Recalc. */
     private var lastFix: Location? = null
+    /** Letzter Fix in Fahrt, mit verlässlichem Kurs. */
+    private var lastCourseFix: Location? = null
 
     private val _currentLocation = MutableStateFlow<LatLng?>(null)
     /** Kalman-geglättete Position (nicht roh). */
@@ -403,6 +405,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         try {
                             TripRecorder.location(location)  // Fahrtenschreiber: jeder Fix, vor allen Filtern
                             lastFix = location
+                            if (location.hasBearing() && location.hasSpeed() && location.speed > RouteProgress.MIN_HEADING_SPEED_MS) lastCourseFix = location
                             val raw = LatLng(location.latitude, location.longitude)
                             _rawLocation.value = raw
                             val now = System.currentTimeMillis()
@@ -615,10 +618,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ?.takeIf { !it.hasAccuracy() || it.accuracy <= LocationProvider.MAX_FIX_ACCURACY_M }
         ?.let { LatLng(it.latitude, it.longitude) }
 
-    /** Aktueller GPS-Kurs für den Routen-Start, nur in Fahrt (darunter ist er Rauschen). Sonst null. */
-    private fun routingCourse(): Float? = lastFix?.takeIf {
-        it.hasBearing() && it.hasSpeed() && it.speed > RouteProgress.MIN_HEADING_SPEED_MS && LocationProvider.ageMs(it) <= 5_000
-    }?.bearing
+    /**
+     * Kurs für den Routen-Start: der GPS-Kurs in Fahrt (darunter ist er Rauschen). Im Stand gilt mit dem Auto der zuletzt
+     * gefahrene weiter — es wendet nicht auf der Stelle —, aber nur für einen kurzen Halt am selben Ort. Sonst null.
+     */
+    private fun routingCourse(): Float? {
+        val fix = lastFix ?: return null
+        val driven = lastCourseFix ?: return null
+        val holds = if (driven === fix) LocationProvider.ageMs(fix) <= 5_000
+            else routingProfile.mode == TravelMode.CAR && LocationProvider.ageMs(driven) <= RouteProgress.STANDING_COURSE_MS &&
+                fix.distanceTo(driven) <= RouteProgress.STANDING_COURSE_RADIUS_M
+        return driven.bearing.takeIf { holds }
+    }
 
     fun selectDestination(result: SearchResult) {
         CrashLogger.log("MainViewModel: selectDestination: ${result.displayName}")

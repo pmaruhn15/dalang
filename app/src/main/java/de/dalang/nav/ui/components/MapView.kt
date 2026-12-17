@@ -33,10 +33,13 @@ import de.dalang.nav.navigation.PoiType
 import de.dalang.nav.navigation.PreviewLine
 import de.dalang.nav.navigation.Route
 import de.dalang.nav.navigation.RouteAlternatives
+import de.dalang.nav.navigation.RouteProgress
 import de.dalang.nav.navigation.RerouteOffer
 import de.dalang.nav.navigation.TrafficLevel
 import de.dalang.nav.navigation.TrafficSegment
 import de.dalang.nav.navigation.TravelMode
+import de.dalang.nav.navigation.alongLine
+import de.dalang.nav.navigation.lineBearing
 import de.dalang.nav.navigation.passedLine
 import de.dalang.nav.navigation.routeAlongM
 import de.dalang.nav.settings.FuelType
@@ -146,19 +149,35 @@ fun MapViewComposable(
     }
     var styleVersion by remember { mutableIntStateOf(0) }
 
-    // Letzte verlässliche Fahrtrichtung (ab 5 km/h) — hält den Pfeil an der Ampel ruhig
-    var lastKnownBearing by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(speed, bearing) {
-        if (speed > 1.39f) lastKnownBearing = bearing
+    // Gefahrener Teil der Route (graue Linie) und, in der Führung, wo die Fahrt auf ihrer Linie steht (Meter ab Start).
+    // Eine Luftlinie ist kein Weg, auf dem man etwas zurücklegt.
+    val passed = remember(route) {
+        route?.geometry?.takeIf { it.size >= 2 && !route.beeline }?.let { PassedTrack(it, OsmRouteMatcher.cumulative(it)) }
     }
+    val routeAlong = if (route != null && passed != null && isNavigating && routeRemainingM != null)
+        routeAlongM(route, passed.cum.last(), routeRemainingM) else null
+    val passedNow by rememberUpdatedState(if (passed != null && routeAlong != null) passed to routeAlong else null)
+
+    // Letzte verlässliche Fahrtrichtung (ab 5 km/h) — hält den Pfeil an der Ampel ruhig. Sie gilt für einen kurzen Halt:
+    // danach ist offen, wie man steht. Dann zählt die Richtung der Route am Standort, ohne Führung bleibt der Pfeil.
+    var lastKnownBearing by remember { mutableStateOf<Float?>(null) }
+    var lastCourseAtMs by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(speed, bearing) {
+        if (speed > 1.39f) {
+            lastKnownBearing = bearing
+            lastCourseAtMs = android.os.SystemClock.elapsedRealtime()
+        }
+    }
+    val shownPose = remember { ShownPose() }
     // Zu Fuß drehen Karte und Pfeil nach dem Kompass (geglättet: HeadingFilter), so wie man das Handy hält — die Route
     // richtet nur die Position aus. Zöge sie auch die Drehung an sich, sähe man vom Drehen des Handys nichts.
     val compass = travelMode == TravelMode.WALK
-    val effectiveRotation = if (compass) heading else if (speed > 1.39f) bearing else lastKnownBearing
+    val effectiveRotation = if (compass) heading else if (speed > 1.39f) bearing
+        else lastKnownBearing?.takeIf { android.os.SystemClock.elapsedRealtime() - lastCourseAtMs <= RouteProgress.STANDING_COURSE_MS }
+            ?: routeAlong?.let { lineBearing(passed!!.line, passed.cum, it) } ?: shownPose.rotation
 
     // Ego-Pose für Marker UND Kamera: pro Fix eine Animation auf die Prognose (Fix + v·Δt, wenn möglich
     // entlang der Route) statt auf den Fix selbst — sonst steht beides eine Fix-Periode hinter dem Auto.
-    val shownPose = remember { ShownPose() }
     val fixPlan = remember(currentLocation) {
         currentLocation?.let { fix ->
             val now = android.os.SystemClock.uptimeMillis()
@@ -692,6 +711,8 @@ fun MapViewComposable(
                         style.getLayer("location-layer")?.setProperties(
                             PropertyFactory.iconRotate(interpRotation)
                         )
+                        // der gefahrene Teil der Route endet dort, wo der Pfeil gerade steht
+                        passedNow?.let { (track, nearM) -> showPassed(style, track, nearM, LatLng(interpLat, interpLng), isDarkTheme) }
                     }
                 } catch (e: Exception) {
                     // Ignore animation frame errors
@@ -709,10 +730,6 @@ fun MapViewComposable(
             markerAnimator = null
         }
     }
-
-    // Gefahrener Teil der Route: Meter ab Start je Punkt ihrer Linie und der Stand der grauen Linie darüber
-    val passedCum = remember(route) { route?.geometry?.let { OsmRouteMatcher.cumulative(it) } }
-    val passed = remember(route) { PassedTrack() }
 
     // Route zeichnen (mit Traffic-Farben wenn verfügbar)
     LaunchedEffect(route, isNavigating, previewLines, rerouteOffer, isMapReady, styleVersion, isDarkTheme) {
@@ -783,7 +800,7 @@ fun MapViewComposable(
                         // Vorschau: andere Routen nur abweichend grau + Badges; Fahrt: keine grauen Linien, nur Angebot (grün)
                         if (previewLines.isNotEmpty()) drawPreviewLines(style, previewLines, isDarkTheme)
                         if (isNavigating && rerouteOffer != null) drawRerouteOffer(style, rerouteOffer, isDarkTheme)
-                        if (isNavigating && passedCum != null && passedCum.size == route.geometry.size) showPassed(style, route.geometry, passedCum, passed, isDarkTheme, create = true)
+                        if (isNavigating && passed != null && passed.line === route.geometry) showPassed(style, passed, routeAlong, shownPose.pos, isDarkTheme, create = true)
 
                         // Location-Layer nach oben bringen (über Route)
                         bringLocationLayerToTop(style, shownPose.rotation)
@@ -798,18 +815,6 @@ fun MapViewComposable(
         } catch (e: Exception) {
             CrashLogger.logError("MapView", "getStyle failed in LaunchedEffect", e)
         }
-    }
-
-    // Gefahrener Teil der Route in Grau, mit jedem Standort ein Stück weiter
-    LaunchedEffect(routeRemainingM, isNavigating, isMapReady) {
-        val line = route?.geometry ?: return@LaunchedEffect
-        val cum = passedCum ?: return@LaunchedEffect
-        // eine Luftlinie ist kein Weg, auf dem man etwas zurücklegt
-        if (!isMapReady || !isNavigating || routeRemainingM == null || line.size < 2 || route.beeline) return@LaunchedEffect
-        // erst bis zum vorigen Standort: der Pfeil gleitet noch dorthin, wo die Fahrt schon ist — Grau vor ihm sähe falsch aus
-        passed.alongM = passed.nextM
-        passed.nextM = routeAlongM(route, cum.last(), routeRemainingM)
-        mapLibreMap?.getStyle { style -> showPassed(style, line, cum, passed, isDarkTheme) }
     }
 
     // ÖPNV-Verbindung: Fahrten in Linienfarbe, Fußwege gestrichelt, Ein-/Ausstiege (TransitMapLayers); null räumt ab.
@@ -1469,16 +1474,17 @@ private fun positionArrowBitmap(dpPx: Float, isDarkTheme: Boolean): Bitmap {
 
 /** Ab so vielen Punkten im wachsenden Stück des gefahrenen Teils rückt das feste nach. */
 private const val PASSED_NEAR_POINTS = 200
+/** Erst ab so vielen Metern Unterschied wird das wachsende Stück neu gesetzt — der Pfeil verdeckt, was dazwischen liegt. */
+private const val PASSED_STEP_M = 3.0
 private val PASSED_PARTS = listOf("far", "near")
 
 /**
- * Stand der grauen Linie über dem gefahrenen Teil der Route: bis Punkt [far] der Linie liegt sie fest, dahinter wächst
- * sie bis [alongM] Meter nach dem Start. [nextM] = der jüngste Standort; gezeichnet wird er erst mit dem nächsten.
+ * Stand der grauen Linie über dem gefahrenen Teil der Route [line] ([cum] = Meter ab Start je Punkt): bis Punkt [far]
+ * liegt sie fest, dahinter wächst sie bis [alongM] Meter nach dem Start.
  */
-private class PassedTrack {
+private class PassedTrack(val line: List<LatLng>, val cum: DoubleArray) {
     var far = 0
     var alongM = 0.0
-    var nextM = 0.0
 }
 
 private fun removePassed(style: Style) {
@@ -1489,14 +1495,21 @@ private fun removePassed(style: Style) {
 }
 
 /**
- * Legt den gefahrenen Teil der Route grau über ihre Linie. In zwei Stücken: das hintere liegt fest und rückt nur nach,
- * wenn das vordere lang wird — so bleibt klein, was mit jedem Standort neu gesetzt wird. [create] legt die Ebenen
- * zuoberst an (der Positionspfeil gehört danach wieder darüber); ohne sie ändert sich nur, was schon liegt.
+ * Legt den gefahrenen Teil der Route grau über ihre Linie, bis dorthin, wo der Pfeil ([pos]) auf ihr steht — gesucht
+ * um [nearM] herum, den Stand der Fahrt in Metern ab Start; fehlt eins von beiden, bleibt die Linie, wie sie ist. In
+ * zwei Stücken: das hintere liegt fest und rückt nur nach, wenn das vordere lang wird — so bleibt klein, was laufend neu
+ * gesetzt wird. [create] legt die Ebenen zuoberst an (der Positionspfeil gehört danach wieder darüber); ohne sie ändert
+ * sich nur, was schon liegt.
  */
-private fun showPassed(style: Style, line: List<LatLng>, cum: DoubleArray, track: PassedTrack, isDarkTheme: Boolean, create: Boolean = false) {
+private fun showPassed(style: Style, track: PassedTrack, nearM: Double?, pos: LatLng?, isDarkTheme: Boolean, create: Boolean = false) {
     try {
+        val line = track.line
+        val cum = track.cum
+        val alongM = if (nearM != null && pos != null) alongLine(line, cum, pos, nearM) else track.alongM
+        if (!create && kotlin.math.abs(alongM - track.alongM) < PASSED_STEP_M) return
         val created = style.getSource("passed-far-source") == null
         if (created && !create) return
+        track.alongM = alongM
         var near = passedLine(line, cum, track.alongM, track.far)
         val moved = near.size > PASSED_NEAR_POINTS
         if (moved) {

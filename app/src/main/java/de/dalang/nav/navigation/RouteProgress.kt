@@ -179,6 +179,9 @@ class RouteProgress(
         const val MAX_LATERAL_M = 60.0          // weiter weg = nicht auf der Route
         const val MAX_HEADING_DIFF_DEG = 90.0   // GPS-Kurs vs. Segment; darüber Gegenrichtung
         const val MIN_HEADING_SPEED_MS = 3.0    // darunter ist der GPS-Kurs Rauschen
+        // Im Stand gilt der zuletzt gefahrene Kurs weiter — für einen kurzen Halt, solange man noch dort steht
+        const val STANDING_COURSE_MS = 600_000L
+        const val STANDING_COURSE_RADIUS_M = 30.0
         const val BACK_TOLERANCE_M = 50.0       // erlaubter Rücksprung (GPS-Rauschen, Tunnel-Überschätzung)
         const val AHEAD_BASE_M = 100.0          // Suchfenster nach vorn: s + 2·v·dt + 100 m
         const val ALONG_PENALTY = 0.2           // Kosten (m) je m Abweichung von s + v·dt
