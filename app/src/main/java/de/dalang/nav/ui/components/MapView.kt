@@ -64,6 +64,9 @@ import org.maplibre.android.style.sources.GeoJsonSource
 private const val OPENFREEMAP_LIGHT = "https://tiles.openfreemap.org/styles/positron"
 /** Abstand zwischen Wiederholungen desselben Straßennamens entlang der Straße (Stil-Vorgabe: ein Viertel davon). */
 private const val ROAD_LABEL_SPACING_PX = 1000f
+/** Rundung der Gebäudeecken und Dicke der Dachschicht der Gebäudekörper, in Metern. */
+private const val BUILDING_CORNER_M = 2f
+private const val BUILDING_ROOF_M = 0.5f
 /** Ebenen der Stile mit Straßennamen und Nummernschildern (Anfang der Ebenen-Id). */
 private val ROAD_LABEL_LAYERS = listOf("highway-name", "highway_name", "highway-shield", "road_shield")
 // Custom dark style aus Assets (mit ausgeblendeten Einbahnstraßen-Pfeilen und Gehwegen)
@@ -1515,23 +1518,38 @@ private fun showPassed(style: Style, line: List<LatLng>, cum: DoubleArray, track
 }
 
 /**
- * Gebäude als Körper in ihrer Höhe, leicht durchsichtig — nur nah herangezoomt, wo die geneigte Fahransicht sie zeigt.
- * Direkt über den Grundrissen, also unter Beschriftungen und allem, was später dazukommt (Route, Marker). Bringt der
- * Stil schon Körper mit, bleibt er, wie er ist.
+ * Gebäude als gläserne Körper in ihrer Höhe: Wände kaum sichtbar, das Dach als helle Fläche, Ecken gerundet — nur nah
+ * herangezoomt, wo die geneigte Fahransicht sie zeigt. Über den Straßen, damit ein Haus die Straße dahinter verdeckt,
+ * aber unter Beschriftungen und allem, was später dazukommt (Route, Marker). Bringt der Stil schon Körper mit, bleibt
+ * er, wie er ist.
  */
 private fun add3dBuildings(style: Style, isDarkTheme: Boolean) {
     try {
         if (style.layers.any { it is FillExtrusionLayer }) return
-        val flat = style.layers.filterIsInstance<FillLayer>().lastOrNull { it.sourceLayer == "building" } ?: return
-        val layer = FillExtrusionLayer("building-3d", flat.sourceId).withSourceLayer("building").withProperties(
-            PropertyFactory.fillExtrusionColor(android.graphics.Color.parseColor(if (isDarkTheme) "#2E2E32" else "#D0D0CA")),
-            PropertyFactory.fillExtrusionHeight(Expression.get("render_height")),
-            PropertyFactory.fillExtrusionBase(Expression.get("render_min_height")),
-            PropertyFactory.fillExtrusionOpacity(0.4f))
-        // Umrisse, deren Teile einzeln erfasst sind, zählen nicht doppelt
-        layer.setFilter(Expression.not(Expression.has("hide_3d")))
-        layer.minZoom = 15f
-        style.addLayerAbove(layer, flat.id)
+        val flats = style.layers.filterIsInstance<FillLayer>().filter { it.sourceLayer == "building" }
+        val flat = flats.lastOrNull() ?: return
+        val height = Expression.get("render_height")
+        val ground = Expression.get("render_min_height")
+        fun body(id: String, color: String, opacity: Float, base: Expression) =
+            FillExtrusionLayer(id, flat.sourceId).withSourceLayer("building").withProperties(
+                PropertyFactory.fillExtrusionColor(android.graphics.Color.parseColor(color)),
+                PropertyFactory.fillExtrusionHeight(height),
+                PropertyFactory.fillExtrusionBase(base),
+                PropertyFactory.fillExtrusionOpacity(opacity),
+                PropertyFactory.fillExtrusionRoundedCornerDistance(BUILDING_CORNER_M)).apply {
+                // Umrisse, deren Teile einzeln erfasst sind, zählen nicht doppelt
+                setFilter(Expression.not(Expression.has("hide_3d")))
+                minZoom = 15f
+            }
+        val walls = body("building-3d", if (isDarkTheme) "#4E4E56" else "#DEDED9", if (isDarkTheme) 0.22f else 0.12f, ground)
+        // das Dach ist nur die oberste Schicht des Körpers, heller und deutlicher als die Wände
+        val roof = body("building-3d-roof", if (isDarkTheme) "#6A6A72" else "#FFFFFF", if (isDarkTheme) 0.35f else 0.55f,
+            Expression.max(ground, Expression.subtract(height, Expression.literal(BUILDING_ROOF_M))))
+        val roads = style.layers.lastOrNull { (it as? LineLayer)?.sourceLayer == "transportation" }
+        style.addLayerAbove(walls, (roads ?: flat).id)
+        style.addLayerAbove(roof, walls.id)
+        // der Grundriss darunter bekommt dieselbe Rundung, sonst schauen seine Ecken unter dem Körper hervor
+        flats.forEach { it.setProperties(PropertyFactory.fillRoundedCornerDistance(BUILDING_CORNER_M)) }
     } catch (e: Exception) {
         CrashLogger.logError("MapView", "add3dBuildings failed", e)
     }

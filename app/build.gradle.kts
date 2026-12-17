@@ -3,6 +3,7 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // Tests liegen bewusst NICHT im Repo (privat, mit lokalen Aufzeichnungen). Ordner mit java/ und resources/
@@ -32,8 +33,8 @@ android {
         applicationId = "de.dalang.nav"
         minSdk = 29
         targetSdk = 34
-        versionCode = 153
-        versionName = "1.9.10"
+        versionCode = 154
+        versionName = "1.9.11"
         // Upload-Link aus Env/CI-Secret, steht nicht im Repo; leer = Upload aus
         buildConfigField("String", "DALANG_DEBUG_UPLOAD_URL", "\"${System.getenv("DALANG_DEBUG_UPLOAD_URL") ?: ""}\"")
         ndk { abiFilters += "arm64-v8a" }  // nur aktuelle 64-Bit-Geräte → APK deutlich kleiner
@@ -58,9 +59,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
 
     buildFeatures {
         compose = true
@@ -89,10 +87,10 @@ android {
     packaging {
         jniLibs { useLegacyPackaging = true }
     }
+}
 
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.8"
-    }
+kotlin {
+    compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
 dependencies {
@@ -112,7 +110,7 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.7.7")
 
     // MapLibre for OpenStreetMap
-    implementation("org.maplibre.gl:android-sdk:11.0.0")
+    implementation("org.maplibre.gl:android-sdk:13.8.0")
 
     // Location Services (without Google Play)
     implementation("androidx.core:core-ktx:1.12.0")
