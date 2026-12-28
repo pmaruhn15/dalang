@@ -11,6 +11,7 @@ import com.k2fsa.sherpa.onnx.OfflineTtsConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsVitsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import de.dalang.nav.BuildConfig
+import de.dalang.nav.navigation.splitStartCall
 import de.dalang.nav.settings.SettingsRepository
 import de.dalang.nav.util.CrashLogger
 import kotlinx.coroutines.*
@@ -18,6 +19,26 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.FileOutputStream
+
+// Ruf statt Ansage: gedehnt erzeugt, dann höher und lauter abgespielt
+private const val SHOUT_SPEED = 0.8f
+private const val SHOUT_PITCH = 1.12f
+private const val SHOUT_MAX_GAIN = 1.6f
+
+/**
+ * Macht aus gesprochenen [samples] einen Ruf: [pitch] > 1 hebt die Stimme (und kürzt sie um denselben Faktor), dazu so
+ * laut, wie es ohne Übersteuern geht, höchstens [maxGain]-fach.
+ */
+internal fun shout(samples: FloatArray, pitch: Float, maxGain: Float): FloatArray {
+    val peak = samples.maxOfOrNull { kotlin.math.abs(it) } ?: return samples
+    val gain = if (peak > 0f) minOf(maxGain, 0.95f / peak) else 1f
+    return FloatArray((samples.size / pitch).toInt()) { i ->
+        val at = i.toDouble() * pitch
+        val j = at.toInt()
+        val next = samples[minOf(j + 1, samples.lastIndex)]
+        ((samples[j] + (next - samples[j]) * (at - j)) * gain).toFloat()
+    }
+}
 
 /**
  * Piper TTS Wrapper für hochwertige deutsche Sprachausgabe
@@ -212,15 +233,17 @@ class PiperTts(private val context: Context) {
 
                     CrashLogger.log("PiperTts: Speaking: $text")
 
-                    // Audio generieren
-                    val audio = ttsInstance.generate(
-                        text = text,
-                        sid = 0,
-                        speed = speed
-                    )
+                    // Audio generieren; der Ruf zum Fahrtbeginn am Ende wird gedehnt erzeugt und gerufen
+                    val (spoken, call) = splitStartCall(text)
+                    var samples = if (spoken.isBlank()) FloatArray(0) else ttsInstance.generate(text = spoken, sid = 0, speed = speed).samples
+                    if (call != null) {
+                        // kurz Luft holen vor dem Ruf
+                        if (samples.isNotEmpty()) samples += FloatArray(ttsInstance.sampleRate() / 5)
+                        samples += shout(ttsInstance.generate(text = call, sid = 0, speed = speed * SHOUT_SPEED).samples, SHOUT_PITCH, SHOUT_MAX_GAIN)
+                    }
 
                     // Audio abspielen (blockiert bis fertig)
-                    playAudio(audio.samples, ttsInstance.sampleRate())
+                    playAudio(samples, ttsInstance.sampleRate())
 
                 } catch (e: Exception) {
                     CrashLogger.logError("PiperTts", "speak failed", e)

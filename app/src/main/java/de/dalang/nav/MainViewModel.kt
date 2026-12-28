@@ -1643,8 +1643,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastJamAnnounceMs = now
         announcedJamDelayS = delayS  // nächste Ansage erst bei weiteren +10 min
         val cal = java.util.Calendar.getInstance().apply { timeInMillis = now + (tCurrentS * 1000).toLong() }
-        val m = cal.get(java.util.Calendar.MINUTE)
-        val hhmm = "${cal.get(java.util.Calendar.HOUR_OF_DAY)} Uhr" + if (m > 0) " $m" else ""
+        val hhmm = spokenTime(cal.get(java.util.Calendar.HOUR_OF_DAY), cal.get(java.util.Calendar.MINUTE))
         navigationService?.speak("Stau auf der Route. Ankunft jetzt $hhmm.")
     }
 
@@ -1833,8 +1832,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 CrashLogger.log("MainViewModel: Skipping non-relevant instruction: ${step.maneuver.type}")
                 return
             }
-            // gesprochen beginnt die Fahrt mit dem Ruf; die Anzeige behält den deutschen Text
-            val instruction = step.toGermanInstruction().replaceFirst("Los geht's", START_CALL)
+            // gesprochen beginnt die Fahrt mit Ziel, Ankunftszeit und dem Ruf; die Anzeige behält den deutschen Text
+            val instruction = if (step.maneuver.type == "depart") {
+                val state = _navigationState.value
+                val arrival = java.util.Calendar.getInstance().apply { add(java.util.Calendar.SECOND, state.totalTimeRemaining.toInt()) }
+                startAnnouncement(state.destinationName, spokenTime(arrival.get(java.util.Calendar.HOUR_OF_DAY), arrival.get(java.util.Calendar.MINUTE)))
+            } else step.toGermanInstruction()
             // der Dienst startet mit der Fahrt und ist bei ihrer ersten Ansage oft noch nicht verbunden
             navigationService?.speak(instruction) ?: run { pendingStartSpeech = instruction }
         } catch (e: Exception) {

@@ -61,6 +61,7 @@ import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.Property
 import org.maplibre.android.style.layers.PropertyFactory
 import org.maplibre.android.style.layers.SymbolLayer
+import org.maplibre.android.style.light.Position
 import org.maplibre.android.style.sources.GeoJsonSource
 
 // OpenFreeMap styles (kostenlos, kein API Key)
@@ -1531,10 +1532,10 @@ private fun showPassed(style: Style, track: PassedTrack, nearM: Double?, pos: La
 }
 
 /**
- * Gebäude als gläserne Körper in ihrer Höhe: Wände kaum sichtbar, das Dach als helle Fläche, Ecken gerundet — nur nah
- * herangezoomt, wo die geneigte Fahransicht sie zeigt. Über den Straßen, damit ein Haus die Straße dahinter verdeckt,
- * aber unter Beschriftungen und allem, was später dazukommt (Route, Marker). Bringt der Stil schon Körper mit, bleibt
- * er, wie er ist.
+ * Gebäude als Körper aus Milchglas in ihrer Höhe: durchscheinende Wände, das Dach als helle Fläche, Ecken gerundet, am
+ * Boden ein heller Rand und ein weicher Schatten — nur nah herangezoomt, wo die geneigte Fahransicht sie zeigt. Über
+ * den Straßen, damit ein Haus die Straße dahinter verdeckt, aber unter Beschriftungen und allem, was später dazukommt
+ * (Route, Marker). Bringt der Stil schon Körper mit, bleibt er, wie er ist.
  */
 private fun add3dBuildings(style: Style, isDarkTheme: Boolean) {
     try {
@@ -1543,6 +1544,8 @@ private fun add3dBuildings(style: Style, isDarkTheme: Boolean) {
         val flat = flats.lastOrNull() ?: return
         val height = Expression.get("render_height")
         val ground = Expression.get("render_min_height")
+        // Umrisse, deren Teile einzeln erfasst sind, zählen nicht doppelt
+        val shown = Expression.not(Expression.has("hide_3d"))
         fun body(id: String, color: String, opacity: Float, base: Expression) =
             FillExtrusionLayer(id, flat.sourceId).withSourceLayer("building").withProperties(
                 PropertyFactory.fillExtrusionColor(android.graphics.Color.parseColor(color)),
@@ -1550,17 +1553,38 @@ private fun add3dBuildings(style: Style, isDarkTheme: Boolean) {
                 PropertyFactory.fillExtrusionBase(base),
                 PropertyFactory.fillExtrusionOpacity(opacity),
                 PropertyFactory.fillExtrusionRoundedCornerDistance(BUILDING_CORNER_M)).apply {
-                // Umrisse, deren Teile einzeln erfasst sind, zählen nicht doppelt
-                setFilter(Expression.not(Expression.has("hide_3d")))
+                setFilter(shown)
                 minZoom = 15f
             }
-        val walls = body("building-3d", if (isDarkTheme) "#4E4E56" else "#DEDED9", if (isDarkTheme) 0.22f else 0.12f, ground)
+        fun outline(id: String, color: String, opacity: Float, width: Expression) =
+            LineLayer(id, flat.sourceId).withSourceLayer("building").withProperties(
+                PropertyFactory.lineColor(android.graphics.Color.parseColor(color)),
+                PropertyFactory.lineOpacity(opacity),
+                PropertyFactory.lineWidth(width),
+                PropertyFactory.lineJoin(Property.LINE_JOIN_ROUND)).apply { minZoom = 15f }
+        val walls = body("building-3d", if (isDarkTheme) "#8A93A3" else "#F2F6FA", if (isDarkTheme) 0.2f else 0.3f, ground)
         // das Dach ist nur die oberste Schicht des Körpers, heller und deutlicher als die Wände
-        val roof = body("building-3d-roof", if (isDarkTheme) "#6A6A72" else "#FFFFFF", if (isDarkTheme) 0.35f else 0.55f,
+        val roof = body("building-3d-roof", if (isDarkTheme) "#D5DCE8" else "#FFFFFF", if (isDarkTheme) 0.22f else 0.65f,
             Expression.max(ground, Expression.subtract(height, Expression.literal(BUILDING_ROOF_M))))
         val roads = style.layers.lastOrNull { (it as? LineLayer)?.sourceLayer == "transportation" }
         style.addLayerAbove(walls, (roads ?: flat).id)
         style.addLayerAbove(roof, walls.id)
+        // weiches Licht, fest zum Bildschirm: die Seiten eines Körpers sind verschieden hell, und beim Drehen der Karte
+        // bleibt die Schattenseite dieselbe
+        style.light?.apply {
+            anchor = Property.ANCHOR_VIEWPORT
+            position = Position.fromPosition(1.5f, 250f, 35f)
+            intensity = if (isDarkTheme) 0.35f else 0.4f
+        }
+        // Schatten am Boden: eine unscharfe Linie unter den Grundrissen, von der nur die äußere Hälfte sichtbar bleibt
+        val shadowWidth = Expression.interpolate(Expression.exponential(2f), Expression.zoom(),
+            Expression.stop(15, 3f), Expression.stop(18, 22f))
+        style.addLayerBelow(outline("building-shadow", "#000000", if (isDarkTheme) 0.6f else 0.2f, shadowWidth)
+            .withProperties(PropertyFactory.lineBlur(shadowWidth)), flats.first().id)
+        // heller Rand am Boden, durch den Körper hindurch zu sehen
+        style.addLayerAbove(outline("building-edge", if (isDarkTheme) "#C5CEDD" else "#FFFFFF", if (isDarkTheme) 0.3f else 0.95f,
+            Expression.interpolate(Expression.linear(), Expression.zoom(), Expression.stop(15, 0.6f), Expression.stop(18, 2f)))
+            .apply { setFilter(shown) }, flat.id)
         // der Grundriss darunter bekommt dieselbe Rundung, sonst schauen seine Ecken unter dem Körper hervor
         flats.forEach { it.setProperties(PropertyFactory.fillRoundedCornerDistance(BUILDING_CORNER_M)) }
     } catch (e: Exception) {

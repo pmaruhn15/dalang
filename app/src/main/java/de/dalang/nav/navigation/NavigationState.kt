@@ -299,8 +299,19 @@ fun hasArrived(p: RouteProgress, toDestM: Double, guidance: Guidance = Guidance.
 /** Dank nach „Ziel erreicht“: englischer Satz in deutscher Schreibweise, damit die deutsche Stimme ihn mit hörbarem Akzent spricht. */
 const val ARRIVAL_THANKS = "Senk ju for träwelling wis Da Lang."
 
-/** Ruf zum Fahrtbeginn; so geschrieben, wie ihn die deutsche Stimme sprechen soll. */
-const val START_CALL = "Lets facking go"
+/** Ruf zum Fahrtbeginn; so geschrieben, wie ihn die deutsche Stimme sprechen soll. Die Sprachausgabe ruft ihn, statt ihn zu sprechen. */
+const val START_CALL = "Lets facking go!"
+
+/** Uhrzeit, wie sie gesprochen wird: „14 Uhr 5“, zur vollen Stunde „14 Uhr“. */
+fun spokenTime(hour: Int, minute: Int): String = "$hour Uhr" + if (minute > 0) " $minute" else ""
+
+/** Ansage zum Fahrtbeginn: wohin es geht, wann man ankommt ([arrival], gesprochene Uhrzeit), zuletzt der Ruf. */
+fun startAnnouncement(destinationName: String?, arrival: String): String =
+    (destinationName?.takeIf { it.isNotBlank() }?.let { "Ziel: $it. " } ?: "") + "Ankunft um $arrival. $START_CALL"
+
+/** Eine Ansage als gesprochener Teil und der Ruf zum Fahrtbeginn an ihrem Ende (null = sie endet nicht mit ihm). */
+fun splitStartCall(text: String): Pair<String, String?> =
+    if (text.endsWith(START_CALL)) text.removeSuffix(START_CALL).trim() to START_CALL else text to null
 
 /** Autobahn (OSM motorway) oder Schnellstraße (geplant >= 85 km/h). */
 fun isFastRoad(roadStep: RouteStep?): Boolean = roadStep?.isMotorway == true || plannedKmh(roadStep) >= 85

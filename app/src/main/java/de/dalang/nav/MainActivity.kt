@@ -94,6 +94,7 @@ import de.dalang.nav.util.DebugUpload
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Stop
 
 class MainActivity : ComponentActivity() {
@@ -263,7 +264,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         transitState.shown?.let { mapItinerary(it, transitGuidance, walkRouted, walkStart) }
     }
 
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    var menuOpen by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -459,29 +460,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         }
     }
 
-    ModalNavigationDrawer(
-        drawerState = drawerState,
-        gesturesEnabled = drawerState.isOpen,  // Allow close gestures when open, but don't open by swipe
-        drawerContent = {
-            ModalDrawerSheet(
-                modifier = Modifier.width(300.dp)
-            ) {
-                DrawerContent(
-                    onCloseDrawer = { scope.launch { drawerState.close() } },
-                    onBikeProfileChanged = viewModel::onBikeProfileChanged,
-                    onSettingsChanged = {
-                        // Settings aktualisieren
-                        preferredFuelType = settingsRepository.preferredFuelType
-                        vehicleRangeKm = settingsRepository.vehicleRangeKm
-                        progressByTime = settingsRepository.progressByTime
-                        poiSettingsVersion++  // POI Layer Update triggern
-                        // Theme-Modus aktualisieren
-                        viewModel.setThemeMode(settingsRepository.themeMode)
-                    }
-                )
-            }
-        }
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(
         snackbarHost = {
             // während der Fahrt über der Fahrt-Anzeige: sonst verdeckt eine Meldung Ankunft und Restzeit
@@ -622,7 +601,7 @@ fun DaLangAppContent(viewModel: MainViewModel) {
                         viewModel.clearSearch()
                         // showRecentDestinations wird automatisch durch derivedState aktualisiert
                     },
-                    onMenuClick = { scope.launch { drawerState.open() } },
+                    onMenuClick = { menuOpen = true },
                     onFocusChanged = { focused ->
                         isSearchFieldFocused = focused
                     },
@@ -750,11 +729,11 @@ fun DaLangAppContent(viewModel: MainViewModel) {
         val back = backAction(
             guiding = navigationState.isNavigating || transitState.companion, loadingRoute = isLoadingRoute,
             transitDetail = transitPreview && transitState.detail, preview = navigationState.route != null || transitPreview,
-            searchOpen = searchOpen, drawerOpen = drawerState.isOpen
+            searchOpen = searchOpen, drawerOpen = menuOpen
         )
         BackHandler(enabled = back != BackAction.SYSTEM) {
             when (back) {
-                BackAction.CLOSE_DRAWER -> scope.launch { drawerState.close() }
+                BackAction.CLOSE_DRAWER -> menuOpen = false
                 BackAction.TO_BACKGROUND -> (context as? android.app.Activity)?.moveTaskToBack(true)
                 BackAction.CANCEL_LOADING -> cancelRouteLoading()
                 BackAction.CLOSE_TRANSIT_DETAIL -> viewModel.transit.closeDetail()
@@ -894,6 +873,26 @@ fun DaLangAppContent(viewModel: MainViewModel) {
 
     }
     }
+    // Menü: ganzflächig über allem — ein schmaler Streifen am Rand ließe quer den größten Teil des Bildschirms ungenutzt
+    AnimatedVisibility(visible = menuOpen, enter = slideInHorizontally { -it }, exit = slideOutHorizontally { -it }) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            Box(modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing)) {
+                DrawerContent(
+                    onCloseDrawer = { menuOpen = false },
+                    onBikeProfileChanged = viewModel::onBikeProfileChanged,
+                    onSettingsChanged = {
+                        // Settings aktualisieren
+                        preferredFuelType = settingsRepository.preferredFuelType
+                        vehicleRangeKm = settingsRepository.vehicleRangeKm
+                        progressByTime = settingsRepository.progressByTime
+                        poiSettingsVersion++  // POI Layer Update triggern
+                        // Theme-Modus aktualisieren
+                        viewModel.setThemeMode(settingsRepository.themeMode)
+                    }
+                )
+            }
+        }
+    }
     }
 }
 
@@ -959,7 +958,6 @@ fun MapClickDialog(
     }
 }
 
-@Suppress("UNUSED_PARAMETER")
 @Composable
 fun DrawerContent(
     onCloseDrawer: () -> Unit,
@@ -996,32 +994,8 @@ fun DrawerContent(
     var piperTtsEnabled by remember { mutableStateOf(settingsRepository.piperTtsEnabled) }
     var progressByTime by remember { mutableStateOf(settingsRepository.progressByTime) }
 
-    Column(
-        modifier = Modifier
-            .fillMaxHeight()
-            .padding(16.dp)
-            .verticalScroll(rememberScrollState())
-    ) {
-        Spacer(modifier = Modifier.height(32.dp))
-
-        Text(
-            text = "DaLang",
-            style = MaterialTheme.typography.headlineMedium,
-            color = MaterialTheme.colorScheme.onSurface
-        )
-
-        Text(
-            text = "Navigation",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        HorizontalDivider()
-
-        Spacer(modifier = Modifier.height(16.dp))
-
+    // Abschnitte des Menüs: je nach Breite stehen sie in einer bis drei Spalten nebeneinander
+    val sections = listOf<@Composable ColumnScope.() -> Unit>({
         // POIs auf Karte
         NavigationDrawerItem(
             label = { Text("POIs auf Karte") },
@@ -1070,12 +1044,7 @@ fun DrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        HorizontalDivider()
-
-        Spacer(modifier = Modifier.height(8.dp))
-
+    }, {
         // Theme-Modus Einstellung
         var currentThemeMode by remember { mutableStateOf(settingsRepository.themeMode) }
         Column(
@@ -1124,12 +1093,7 @@ fun DrawerContent(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        HorizontalDivider()
-
-        Spacer(modifier = Modifier.height(8.dp))
-
+    }, {
         // Rad-Profil (wirkt ab der nächsten Routenberechnung im Modus Rad; eine offene Rad-Vorschau wird neu berechnet)
         var bikeProfile by remember { mutableStateOf(settingsRepository.bikeProfile) }
         Column(
@@ -1212,12 +1176,7 @@ fun DrawerContent(
             ) { Text("Zurücksetzen") }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        HorizontalDivider()
-
-        Spacer(modifier = Modifier.height(8.dp))
-
+    }, {
         // Piper TTS Toggle
         Row(
             modifier = Modifier
@@ -1286,12 +1245,7 @@ fun DrawerContent(
             )
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        HorizontalDivider()
-
-        Spacer(modifier = Modifier.height(8.dp))
-
+    }, {
         // Benachrichtigungen aus (Berechtigung abgelehnt oder in den System-Einstellungen abgeschaltet): Hinweis mit Sprung
         // dorthin — von selbst fragt die App nur einmal ([askNotificationPermission])
         val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
@@ -1376,12 +1330,7 @@ fun DrawerContent(
             modifier = Modifier.padding(vertical = 4.dp)
         )
 
-        Spacer(modifier = Modifier.weight(1f))
-
-        HorizontalDivider()
-
-        Spacer(modifier = Modifier.height(8.dp))
-
+    }, {
         // Über
         NavigationDrawerItem(
             label = { Text("Über") },
@@ -1399,6 +1348,53 @@ fun DrawerContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 16.dp, top = 8.dp)
         )
+    })
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        // so viele Spalten, wie in der Breite eines schmalen Menüs nebeneinander passen
+        val columns = (maxWidth / 300.dp).toInt().coerceIn(1, 3)
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "DaLang",
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Navigation",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                // ganzflächig bleibt daneben nichts frei, auf das man zum Schließen tippen könnte
+                IconButton(onClick = onCloseDrawer) {
+                    Icon(Icons.Filled.Close, contentDescription = "Menü schließen")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            HorizontalDivider()
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                sections.chunked((sections.size + columns - 1) / columns).forEach { group ->
+                    Column(modifier = Modifier.weight(1f)) {
+                        group.forEachIndexed { i, section ->
+                            if (i > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                            section(this)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // HERE Settings Dialog

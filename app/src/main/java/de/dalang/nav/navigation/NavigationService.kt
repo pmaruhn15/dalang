@@ -231,7 +231,16 @@ class NavigationService : Service(), TextToSpeech.OnInitListener {
         }
         val audio = getSystemService(AUDIO_SERVICE) as android.media.AudioManager
         audio.requestAudioFocus(duckOthers)
-        val r = androidTts?.speak(text, queueMode, null, text.hashCode().toString())
+        // der Ruf zum Fahrtbeginn am Ende einer Ansage wird höher und etwas langsamer gesprochen
+        val (spoken, call) = splitStartCall(text)
+        var r = if (spoken.isBlank()) TextToSpeech.SUCCESS else androidTts?.speak(spoken, queueMode, null, text.hashCode().toString())
+        if (call != null && r == TextToSpeech.SUCCESS) {
+            androidTts?.setPitch(1.3f)
+            androidTts?.setSpeechRate(0.9f)
+            r = androidTts?.speak(call, if (spoken.isBlank()) queueMode else TextToSpeech.QUEUE_ADD, null, call.hashCode().toString())
+            androidTts?.setPitch(1.0f)
+            androidTts?.setSpeechRate(1.0f)
+        }
         if (r != TextToSpeech.SUCCESS) {
             CrashLogger.logError("NavigationService", "Android TTS nimmt die Ansage nicht an (Ergebnis $r)")
             androidUtteranceEnded()
